@@ -79,7 +79,16 @@ jobs:
         use.cuda: 'ON'
     maxParallel: 4
   steps:
-  - bash: echo "##vso[task.prependpath]$CONDA/bin"
+  # ubuntu-latest no longer ships Miniconda preinstalled at $CONDA, so install
+  # it explicitly (mirroring the macOS job below).
+  - script: |
+      mkdir -p ~/miniconda
+      curl -sSL https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh -o ~/miniconda/miniconda.sh
+      bash ~/miniconda/miniconda.sh -b -u -p ~/miniconda
+      rm ~/miniconda/miniconda.sh
+      ~/miniconda/bin/conda init bash
+    displayName: Install miniconda in runner
+  - bash: echo "##vso[task.prependpath]$HOME/miniconda/bin"
     displayName: Add conda to PATH
   - script: |
       conda env create -n tomopy --quiet -f envs/linux-$(python.version).yml --solver=libmamba
