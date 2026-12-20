@@ -105,6 +105,21 @@ class ReconstructionAlgorithmTestCase(unittest.TestCase):
                         read_file('fbp.npy'),
                         rtol=1e-2)
 
+    def test_fbp_filter_name_affects_output(self):
+        # Regression test for #663: fbp used to ignore filter_name and
+        # produce byte-identical output for every filter. Each distinct
+        # filter must now produce a distinct reconstruction.
+        results = {
+            name: recon(self.prj, self.ang,
+                        algorithm='fbp', filter_name=name)
+            for name in ('ramlak', 'shepp', 'parzen', 'butterworth', 'none')
+        }
+        names = list(results)
+        for i, a in enumerate(names):
+            for b in names[i + 1:]:
+                assert not np.array_equal(results[a], results[b]), (
+                    f"fbp output identical for filters {a!r} and {b!r}")
+
     def test_gridrec_custom(self):
         assert_allclose(
             recon(self.prj, self.ang, algorithm='gridrec', filter_name='none'),
