@@ -31,5 +31,6 @@ dependencies:
   - mkl
   - mkl-devel
   - mkl_fft >=1.2,<2
+  - opencv>=3.4,<5
   - pytest
   - pytest-cov

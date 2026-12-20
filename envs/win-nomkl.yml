@@ -22,6 +22,6 @@ dependencies:
   - tifffile>=2019,<2025.2.18
   # Optional packages
   - nomkl
-  - opencv>=3.4
+  - opencv>=3.4,<5
   - pytest
   - pytest-cov

@@ -23,6 +23,6 @@ dependencies:
   # - pyctest>0.0.10
   # - timemory=*=py37h* # the nompi build
   - nomkl
-  - opencv>=3.4
+  - opencv>=3.4,<5
   - pytest
   - pytest-cov
