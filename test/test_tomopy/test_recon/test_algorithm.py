@@ -120,6 +120,19 @@ class ReconstructionAlgorithmTestCase(unittest.TestCase):
                 assert not np.array_equal(results[a], results[b]), (
                     f"fbp output identical for filters {a!r} and {b!r}")
 
+    def test_fbp_per_filter_baseline(self):
+        # Pin each filter's output against a stored baseline so a silent
+        # regression in a single filter's formula is caught, not just the
+        # byte-identical-to-every-other-filter case.
+        for name in ('none', 'ramlak', 'shepp', 'cosine', 'hann',
+                     'hamming', 'parzen', 'butterworth'):
+            assert_allclose(
+                recon(self.prj, self.ang,
+                      algorithm='fbp', filter_name=name),
+                read_file(f'fbp_{name}.npy'),
+                rtol=1e-2,
+                err_msg=f"fbp output drifted for filter {name!r}")
+
     def test_gridrec_custom(self):
         assert_allclose(
             recon(self.prj, self.ang, algorithm='gridrec', filter_name='none'),
