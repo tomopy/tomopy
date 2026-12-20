@@ -18,7 +18,7 @@ dependencies:
   - ninja
   - numexpr==2.*
   - numpy>=2.0,<3
-  - python
+  - python=3.10
   - pywavelets==1.*
   - scikit-image>=0.22,<0.26
   - scipy >=1.12,<2
