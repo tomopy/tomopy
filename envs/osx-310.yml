@@ -2,9 +2,12 @@ name: tomopy
 channels:
   - conda-forge
 dependencies:
-  - c-compiler
+  # c-compiler / cxx-compiler intentionally omitted on macOS: the
+  # conda-forge clang 21 shipped with those packages is incompatible with
+  # Apple's stricter ld on macOS 15.4+ ('libLTO.dylib' naming
+  # requirement). Without them, the pipeline's CC=$(which clang) picks
+  # up /usr/bin/clang, which works. See #668.
   - cmake
-  - cxx-compiler
   - dxchange
   - git
   - h5py
