@@ -83,7 +83,7 @@ jobs:
   # it explicitly (mirroring the macOS job below).
   - script: |
       mkdir -p ~/miniconda
-      curl -sSL https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh -o ~/miniconda/miniconda.sh
+      curl -sSL https://repo.anaconda.com/miniconda/Miniconda3-py39_24.5.0-0-Linux-x86_64.sh -o ~/miniconda/miniconda.sh
       bash ~/miniconda/miniconda.sh -b -u -p ~/miniconda
       rm ~/miniconda/miniconda.sh
       ~/miniconda/bin/conda init bash
