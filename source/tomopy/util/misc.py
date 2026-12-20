@@ -112,7 +112,7 @@ def write_tiff(data, fname='tmp/data', digit=None, ext='tiff'):
     if not os.path.exists(dname):
         os.makedirs(dname)
     # Save the file.
-    tifffile.imsave(fname, data)
+    tifffile.imwrite(fname, data)
 
 
 if fft_impl == 'mkl_fft':
