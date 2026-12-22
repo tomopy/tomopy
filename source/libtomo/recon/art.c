@@ -45,124 +45,195 @@
 #include "libtomo/recon.h"
 #include "utils.h"
 
+// Threshold above which 32x32 4KB-page-blocked recon layout eliminates STLB/L2 thrashing.
+#define ART_BLK32_MIN_PIXELS ((size_t) 128u * 128u)
+
 void
 art(const float* data, int dy, int dt, int dx, const float* center, const float* theta,
     float* recon, int ngridx, int ngridy, int num_iter)
 {
-    if(dy == 0 || dt == 0 || dx == 0)
+    if(dy == 0 || dt == 0 || dx == 0 || num_iter <= 0)
         return;
 
-    float* gridx   = (float*) malloc((ngridx + 1) * sizeof(float));
-    float* gridy   = (float*) malloc((ngridy + 1) * sizeof(float));
-    float* coordx  = (float*) malloc((ngridy + 1) * sizeof(float));
-    float* coordy  = (float*) malloc((ngridx + 1) * sizeof(float));
-    float* ax      = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    float* ay      = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    float* bx      = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    float* by      = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    float* coorx   = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    float* coory   = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    float* dist    = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    int*   indi    = (int*) malloc((ngridx + ngridy) * sizeof(int));
-    float* simdata = (float*) malloc((dy * dt * dx) * sizeof(float));
+    const size_t  plane_len  = (size_t) ngridx * (size_t) ngridy;
+    const size_t  sino_plane = (size_t) dt * (size_t) dx;
+    recon_scratch sc;
+    int           ok = recon_scratch_init(&sc, ngridx, ngridy, dt, dx);
+    assert(ok);
+    (void) ok;
 
-    assert(coordx != NULL && coordy != NULL && ax != NULL && ay != NULL && by != NULL &&
-           bx != NULL && coorx != NULL && coory != NULL && dist != NULL && indi != NULL &&
-           simdata != NULL);
+    // use_double_fmod=0: upstream art uses float fmodf(theta[p], 2*pi); required for 0 ULP parity.
+    recon_precompute_angles(theta, dt, 0, sc.quadrant, sc.sin_p, sc.cos_p);
+    // use_double_yi=0: upstream art computes yi in float using center[0]; required for 0 ULP parity.
+    recon_precompute_yi(dx, center[0], 0, sc.yi);
 
-    int   s, p, d, i, n;
-    int   quadrant;
-    float theta_p, sin_p, cos_p;
-    float mov, xi, yi;
-    int   asize, bsize, csize;
-    float upd;
-    int   ind_data, ind_recon;
+    const float xi = (float) (-ngridx - ngridy);
 
-    for(i = 0; i < num_iter; i++)
+    if(plane_len <= ART_BLK32_MIN_PIXELS)
     {
-        // initialize simdata to zero
-        memset(simdata, 0, dy * dt * dx * sizeof(float));
-
-        preprocessing(ngridx, ngridy, dx, center[0], &mov, gridx,
-                      gridy);  // Outputs: mov, gridx, gridy
-
-        // For each projection angle
-        for(p = 0; p < dt; p++)
+        // Small grid (<= 128x128): fits in L2 / 16 TLB pages directly; zero geometry cache.
+        for(int i = 0; i < num_iter; ++i)
         {
-            // Calculate the sin and cos values
-            // of the projection angle and find
-            // at which quadrant on the cartesian grid.
-            theta_p  = fmodf(theta[p], 2.0f * (float) M_PI);
-            quadrant = calc_quadrant(theta_p);
-            sin_p    = sinf(theta_p);
-            cos_p    = cosf(theta_p);
-
-            // For each detector pixel
-            for(d = 0; d < dx; d++)
+            for(int p = 0; p < dt; ++p)
             {
-                // Calculate coordinates
-                xi = -ngridx - ngridy;
-                yi = 0.5f * (1 - dx) + d + mov;
-                calc_coords(ngridx, ngridy, xi, yi, sin_p, cos_p, gridx, gridy, coordx,
-                            coordy);
+                const int    quadrant = sc.quadrant[p];
+                const float  sin_p    = sc.sin_p[p];
+                const float  cos_p    = sc.cos_p[p];
+                const size_t p_off    = (size_t) p * (size_t) dx;
 
-                // Merge the (coordx, gridy) and (gridx, coordy)
-                trim_coords(ngridx, ngridy, coordx, coordy, gridx, gridy, &asize, ax, ay,
-                            &bsize, bx, by);
-
-                // Sort the array of intersection points (ax, ay) and
-                // (bx, by). The new sorted intersection points are
-                // stored in (coorx, coory). Total number of points
-                // are csize.
-                sort_intersections(quadrant, asize, ax, ay, bsize, bx, by, &csize, coorx,
-                                   coory);
-
-                // Calculate the distances (dist) between the
-                // intersection points (coorx, coory). Find the
-                // indices of the pixels on the reconstruction grid.
-                calc_dist(ngridx, ngridy, csize, coorx, coory, indi, dist);
-
-                // Calculate dist*dist
-                float sum_dist2 = 0.0f;
-                for(n = 0; n < csize - 1; n++)
+                for(int d = 0; d < dx; ++d)
                 {
-                    sum_dist2 += dist[n] * dist[n];
-                }
+                    int asize, bsize, csize;
+                    calc_and_trim_coords(ngridx, ngridy, xi, sc.yi[d], sin_p, cos_p,
+                                         sc.gridx, sc.gridy, &asize, sc.ax, sc.ay, &bsize,
+                                         sc.bx, sc.by);
+                    if(asize + bsize < 2)
+                        continue;
 
-                if(sum_dist2 != 0.0f)
-                {
-                    // For each slice
-                    for(s = 0; s < dy; s++)
+                    sort_intersections(quadrant, asize, sc.ax, sc.ay, bsize, sc.bx, sc.by,
+                                       &csize, sc.coorx, sc.coory);
+                    calc_dist(ngridx, ngridy, csize, sc.coorx, sc.coory, sc.indi,
+                              sc.dist);
+
+                    const int    segs      = csize - 1;
+                    const size_t r         = p_off + (size_t) d;
+                    float        sum_dist2 = 0.0f;
+                    float        sim0      = 0.0f;
+                    for(int n = 0; n < segs; ++n)
                     {
-                        // Calculate simdata
-                        calc_simdata(s, p, d, ngridx, ngridy, dt, dx, csize, indi, dist,
-                                     recon,
-                                     simdata);  // Output: simdata
+                        const float dn = sc.dist[n];
+                        sum_dist2 += dn * dn;
+                        sim0 += recon[sc.indi[n]] * dn;
+                    }
 
-                        // Update
-                        ind_data  = d + p * dx + s * dt * dx;
-                        ind_recon = s * ngridx * ngridy;
-                        upd       = (data[ind_data] - simdata[ind_data]) / sum_dist2;
-                        for(n = 0; n < csize - 1; n++)
+                    if(sum_dist2 != 0.0f)
+                    {
+                        const float upd0 = (data[r] - sim0) / sum_dist2;
+                        for(int n = 0; n < segs; ++n)
                         {
-                            recon[indi[n] + ind_recon] += upd * dist[n];
+                            recon[sc.indi[n]] += upd0 * sc.dist[n];
+                        }
+
+                        for(int s = 1; s < dy; ++s)
+                        {
+                            float* recon_s = recon + (size_t) s * plane_len;
+                            float  sim     = 0.0f;
+                            for(int n = 0; n < segs; ++n)
+                            {
+                                sim += recon_s[sc.indi[n]] * sc.dist[n];
+                            }
+                            const float upd =
+                                (data[(size_t) s * sino_plane + r] - sim) / sum_dist2;
+                            for(int n = 0; n < segs; ++n)
+                            {
+                                recon_s[sc.indi[n]] += upd * sc.dist[n];
+                            }
                         }
                     }
                 }
             }
         }
     }
-    free(gridx);
-    free(gridy);
-    free(coordx);
-    free(coordy);
-    free(ax);
-    free(ay);
-    free(bx);
-    free(by);
-    free(coorx);
-    free(coory);
-    free(dist);
-    free(indi);
-    free(simdata);
+    else
+    {
+        // Large grid (> 128x128): pack recon into 32x32 4KB-page-blocked layout (16x fewer
+        // TLB pages per ray) across slices in bounded-memory batches (<= 1 slice at 2976^2),
+        // preserving exact sequential Kaczmarz updates (0 ULP) with zero 256 MiB cache.
+        const int    nbx        = (ngridx + 31) >> 5;
+        const int    nby        = (ngridy + 31) >> 5;
+        const size_t blk_plane  = (size_t) nbx * (size_t) nby * 1024u;
+        const size_t slice_byte = blk_plane * sizeof(float);
+        int          batch_cap  = (int) (((size_t) 64u * 1024u * 1024u) / slice_byte);
+        if(batch_cap < 1)
+            batch_cap = 1;
+        if(batch_cap > dy)
+            batch_cap = dy;
+
+        float* recon_blk = (float*) malloc((size_t) batch_cap * slice_byte);
+        assert(recon_blk != NULL);
+
+        for(int s0 = 0; s0 < dy; s0 += batch_cap)
+        {
+            const int batch = (dy - s0 < batch_cap) ? (dy - s0) : batch_cap;
+            for(int k = 0; k < batch; ++k)
+            {
+                recon_pack_blk32(recon + (size_t) (s0 + k) * plane_len,
+                                 recon_blk + (size_t) k * blk_plane, ngridx, ngridy);
+            }
+
+            for(int i = 0; i < num_iter; ++i)
+            {
+                for(int p = 0; p < dt; ++p)
+                {
+                    const int    quadrant = sc.quadrant[p];
+                    const float  sin_p    = sc.sin_p[p];
+                    const float  cos_p    = sc.cos_p[p];
+                    const size_t p_off    = (size_t) p * (size_t) dx;
+
+                    for(int d = 0; d < dx; ++d)
+                    {
+                        int asize, bsize, csize;
+                        calc_and_trim_coords(ngridx, ngridy, xi, sc.yi[d], sin_p, cos_p,
+                                             sc.gridx, sc.gridy, &asize, sc.ax, sc.ay,
+                                             &bsize, sc.bx, sc.by);
+                        if(asize + bsize < 2)
+                            continue;
+
+                        sort_intersections(quadrant, asize, sc.ax, sc.ay, bsize, sc.bx,
+                                           sc.by, &csize, sc.coorx, sc.coory);
+                        calc_dist_blk32(ngridx, ngridy, nby, csize, sc.coorx, sc.coory,
+                                        sc.indi, sc.dist);
+
+                        const int    segs      = csize - 1;
+                        const size_t r         = p_off + (size_t) d;
+                        float        sum_dist2 = 0.0f;
+                        float        sim0      = 0.0f;
+                        for(int n = 0; n < segs; ++n)
+                        {
+                            const float dn = sc.dist[n];
+                            sum_dist2 += dn * dn;
+                            sim0 += recon_blk[sc.indi[n]] * dn;
+                        }
+
+                        if(sum_dist2 != 0.0f)
+                        {
+                            const float upd0 =
+                                (data[(size_t) s0 * sino_plane + r] - sim0) / sum_dist2;
+                            for(int n = 0; n < segs; ++n)
+                            {
+                                recon_blk[sc.indi[n]] += upd0 * sc.dist[n];
+                            }
+
+                            for(int k = 1; k < batch; ++k)
+                            {
+                                float* rb  = recon_blk + (size_t) k * blk_plane;
+                                float  sim = 0.0f;
+                                for(int n = 0; n < segs; ++n)
+                                {
+                                    sim += rb[sc.indi[n]] * sc.dist[n];
+                                }
+                                const float upd =
+                                    (data[(size_t) (s0 + k) * sino_plane + r] - sim) /
+                                    sum_dist2;
+                                for(int n = 0; n < segs; ++n)
+                                {
+                                    rb[sc.indi[n]] += upd * sc.dist[n];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            for(int k = 0; k < batch; ++k)
+            {
+                recon_unpack_blk32(recon_blk + (size_t) k * blk_plane,
+                                   recon + (size_t) (s0 + k) * plane_len, ngridx, ngridy);
+            }
+        }
+
+        free(recon_blk);
+    }
+
+    recon_scratch_free(&sc);
 }

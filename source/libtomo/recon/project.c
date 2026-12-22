@@ -47,147 +47,163 @@
 
 volatile unsigned long counter;
 
+#define PROJECT_BLK32_MIN_PIXELS ((size_t) RECON_TILE_DIM * (size_t) RECON_TILE_DIM)
+
 void
 project(const float* obj, int oy, int ox, int oz, float* data, int dy, int dt, int dx,
         const float* center, const float* theta)
 {
+    (void) oy;
     if(dy == 0 || dt == 0 || dx == 0)
         return;
 
-    float* gridx  = (float*) malloc((ox + 1) * sizeof(float));
-    float* gridy  = (float*) malloc((oz + 1) * sizeof(float));
-    float* coordx = (float*) malloc((oz + 1) * sizeof(float));
-    float* coordy = (float*) malloc((ox + 1) * sizeof(float));
-    float* ax     = (float*) malloc((ox + oz + 2) * sizeof(float));
-    float* ay     = (float*) malloc((ox + oz + 2) * sizeof(float));
-    float* bx     = (float*) malloc((ox + oz + 2) * sizeof(float));
-    float* by     = (float*) malloc((ox + oz + 2) * sizeof(float));
-    float* coorx  = (float*) malloc((ox + oz + 2) * sizeof(float));
-    float* coory  = (float*) malloc((ox + oz + 2) * sizeof(float));
-    float* dist   = (float*) malloc((ox + oz + 1) * sizeof(float));
-    int*   indi   = (int*) malloc((ox + oz + 1) * sizeof(int));
+    const size_t  plane_len  = (size_t) ox * (size_t) oz;
+    const size_t  sino_plane = (size_t) dt * (size_t) dx;
+    recon_scratch sc;
+    int           ok = recon_scratch_init(&sc, ox, oz, dt, dx);
+    assert(ok);
+    (void) ok;
 
-    assert(coordx != NULL && coordy != NULL && ax != NULL && ay != NULL && by != NULL &&
-           bx != NULL && coorx != NULL && coory != NULL && dist != NULL && indi != NULL);
+    // use_double_fmod=1: upstream project uses (float)fmod(theta[p], 2*M_PI); required for 0 ULP parity.
+    recon_precompute_angles(theta, dt, 1, sc.quadrant, sc.sin_p, sc.cos_p);
+    // use_double_yi=1: upstream project computes (float)((1-dx)/2.0 + d + mov) in double; required for 0 ULP parity.
+    recon_precompute_yi(dx, center[0], 1, sc.yi);
 
-    int   s, p, d;
-    int   quadrant;
-    float theta_p, sin_p, cos_p;
-    float mov, xi, yi;
-    int   asize, bsize, csize;
+    const float xi = (float) (-ox - oz);
 
-    preprocessing(ox, oz, dx, center[0], &mov, gridx,
-                  gridy);  // Outputs: mov, gridx, gridy
-
-    // For each projection angle
-    for(p = 0; p < dt; p++)
+    if(plane_len <= PROJECT_BLK32_MIN_PIXELS)
     {
-        // Calculate the sin and cos values
-        // of the projection angle and find
-        // at which quadrant on the cartesian grid.
-        theta_p  = fmod(theta[p], 2 * M_PI);
-        quadrant = calc_quadrant(theta_p);
-        sin_p    = sinf(theta_p);
-        cos_p    = cosf(theta_p);
-
-        for(d = 0; d < dx; d++)
+        for(int p = 0; p < dt; ++p)
         {
-            // Calculate coordinates
-            xi = -ox - oz;
-            yi = (1 - dx) / 2.0 + d + mov;
-            calc_coords(ox, oz, xi, yi, sin_p, cos_p, gridx, gridy, coordx, coordy);
+            const int   quadrant = sc.quadrant[p];
+            const float sin_p    = sc.sin_p[p];
+            const float cos_p    = sc.cos_p[p];
 
-            // Merge the (coordx, gridy) and (gridx, coordy)
-            trim_coords(ox, oz, coordx, coordy, gridx, gridy, &asize, ax, ay, &bsize, bx,
-                        by);
-
-            // Sort the array of intersection points (ax, ay) and
-            // (bx, by). The new sorted intersection points are
-            // stored in (coorx, coory). Total number of points
-            // are csize.
-            sort_intersections(quadrant, asize, ax, ay, bsize, bx, by, &csize, coorx,
-                               coory);
-
-            // Calculate the distances (dist) between the
-            // intersection points (coorx, coory). Find the
-            // indices of the pixels on the object grid.
-            calc_dist(ox, oz, csize, coorx, coory, indi, dist);
-
-            // For each slice
-            for(s = 0; s < dy; s++)
+            for(int d = 0; d < dx; ++d)
             {
-                // Calculate simdata
-                calc_simdata(s, p, d, ox, oz, dt, dx, csize, indi, dist, obj,
-                             data);  // Output: simulated data
+                int asize, bsize, csize;
+                calc_and_trim_coords(ox, oz, xi, sc.yi[d], sin_p, cos_p, sc.gridx,
+                                     sc.gridy, &asize, sc.ax, sc.ay, &bsize, sc.bx,
+                                     sc.by);
+                if(asize + bsize < 2)
+                    continue;
+
+                sort_intersections(quadrant, asize, sc.ax, sc.ay, bsize, sc.bx, sc.by,
+                                   &csize, sc.coorx, sc.coory);
+                calc_dist(ox, oz, csize, sc.coorx, sc.coory, sc.indi, sc.dist);
+
+                for(int s = 0; s < dy; ++s)
+                {
+                    calc_simdata(s, p, d, ox, oz, dt, dx, csize, sc.indi, sc.dist, obj,
+                                 data);
+                }
             }
         }
     }
+    else
+    {
+        // Large grid (> 256x256): pack object slice(s) into 32x32 4KB-page-blocked layout
+        // so consecutive rays stay L2 + STLB resident while summing in exact ray order (0 ULP).
+        const int    nbx        = (ox + 31) >> 5;
+        const int    nby        = (oz + 31) >> 5;
+        const size_t blk_plane  = (size_t) nbx * (size_t) nby * 1024u;
+        const size_t slice_byte = blk_plane * sizeof(float);
+        int          batch_cap  = (int) (((size_t) 64u * 1024u * 1024u) / slice_byte);
+        if(batch_cap < 1)
+            batch_cap = 1;
+        if(batch_cap > dy)
+            batch_cap = dy;
 
-    free(gridx);
-    free(gridy);
-    free(coordx);
-    free(coordy);
-    free(ax);
-    free(ay);
-    free(bx);
-    free(by);
-    free(coorx);
-    free(coory);
-    free(dist);
-    free(indi);
+        float* obj_blk = (float*) malloc((size_t) batch_cap * slice_byte);
+        assert(obj_blk != NULL);
+
+        for(int s0 = 0; s0 < dy; s0 += batch_cap)
+        {
+            const int batch = (dy - s0 < batch_cap) ? (dy - s0) : batch_cap;
+            for(int k = 0; k < batch; ++k)
+            {
+                recon_pack_blk32(obj + (size_t) (s0 + k) * plane_len,
+                                 obj_blk + (size_t) k * blk_plane, ox, oz);
+            }
+
+            for(int p = 0; p < dt; ++p)
+            {
+                const int    quadrant = sc.quadrant[p];
+                const float  sin_p    = sc.sin_p[p];
+                const float  cos_p    = sc.cos_p[p];
+                const size_t p_off    = (size_t) p * (size_t) dx;
+
+                for(int d = 0; d < dx; ++d)
+                {
+                    int asize, bsize, csize;
+                    calc_and_trim_coords(ox, oz, xi, sc.yi[d], sin_p, cos_p, sc.gridx,
+                                         sc.gridy, &asize, sc.ax, sc.ay, &bsize, sc.bx,
+                                         sc.by);
+                    if(asize + bsize < 2)
+                        continue;
+
+                    sort_intersections(quadrant, asize, sc.ax, sc.ay, bsize, sc.bx, sc.by,
+                                       &csize, sc.coorx, sc.coory);
+                    calc_dist_blk32(ox, oz, nby, csize, sc.coorx, sc.coory, sc.indi,
+                                    sc.dist);
+
+                    const int segs = csize - 1;
+                    for(int k = 0; k < batch; ++k)
+                    {
+                        const float* ob      = obj_blk + (size_t) k * blk_plane;
+                        const size_t idx_dat = (size_t) (s0 + k) * sino_plane + p_off +
+                                               (size_t) d;
+                        float acc = data[idx_dat];
+                        for(int n = 0; n < segs; ++n)
+                        {
+                            acc += ob[sc.indi[n]] * sc.dist[n];
+                        }
+                        data[idx_dat] = acc;
+                    }
+                }
+            }
+        }
+
+        free(obj_blk);
+    }
+
+    recon_scratch_free(&sc);
 }
 
 void
 project2(const float* objx, const float* objy, int oy, int ox, int oz, float* data,
          int dy, int dt, int dx, const float* center, const float* theta)
 {
+    (void) oy;
     if(dy == 0 || dt == 0 || dx == 0)
         return;
 
-    float* gridx  = (float*) malloc((ox + 1) * sizeof(float));
-    float* gridy  = (float*) malloc((oz + 1) * sizeof(float));
-    float* coordx = (float*) malloc((oz + 1) * sizeof(float));
-    float* coordy = (float*) malloc((ox + 1) * sizeof(float));
-    float* ax     = (float*) malloc((ox + oz + 2) * sizeof(float));
-    float* ay     = (float*) malloc((ox + oz + 2) * sizeof(float));
-    float* bx     = (float*) malloc((ox + oz + 2) * sizeof(float));
-    float* by     = (float*) malloc((ox + oz + 2) * sizeof(float));
-    float* coorx  = (float*) malloc((ox + oz + 2) * sizeof(float));
-    float* coory  = (float*) malloc((ox + oz + 2) * sizeof(float));
-    float* dist   = (float*) malloc((ox + oz + 1) * sizeof(float));
-    int*   indx   = (int*) malloc((ox + oz + 1) * sizeof(int));
-    int*   indy   = (int*) malloc((ox + oz + 1) * sizeof(int));
-    int*   indi   = (int*) malloc((ox + oz + 1) * sizeof(int));
+    recon_scratch sc;
+    int           ok   = recon_scratch_init(&sc, ox, oz, dt, dx);
+    int*          indx = (int*) malloc((size_t) (ox + oz + 2) * sizeof(int));
+    int*          indy = (int*) malloc((size_t) (ox + oz + 2) * sizeof(int));
+    assert(ok && indx != NULL && indy != NULL);
+    (void) ok;
 
-    assert(coordx != NULL && coordy != NULL && ax != NULL && ay != NULL && by != NULL &&
-           bx != NULL && coorx != NULL && coory != NULL && dist != NULL && indi != NULL);
+    // use_double_fmod=1: upstream project2 uses (float)fmod(theta[p], 2*M_PI); required for 0 ULP parity.
+    recon_precompute_angles(theta, dt, 1, sc.quadrant, sc.sin_p, sc.cos_p);
+    // use_double_yi=1: upstream project2 computes yi in double; required for 0 ULP parity.
+    recon_precompute_yi(dx, center[0], 1, sc.yi);
 
-    int   s, p, d;
-    int   quadrant;
-    float theta_p, sin_p, cos_p;
-    float srcx, srcy, detx, dety, dv, vx, vy;
-    float mov, xi, yi;
-    int   asize, bsize, csize;
+    const float xi = (float) (-ox - oz);
+    int         s, p, d;
+    float       srcx, srcy, detx, dety, dv, vx, vy;
+    int         asize, bsize, csize;
 
-    preprocessing(ox, oz, dx, center[0], &mov, gridx,
-                  gridy);  // Outputs: mov, gridx, gridy
-
-    // For each projection angle
     for(p = 0; p < dt; p++)
     {
-        // Calculate the sin and cos values
-        // of the projection angle and find
-        // at which quadrant on the cartesian grid.
-        theta_p  = fmod(theta[p], 2 * M_PI);
-        quadrant = calc_quadrant(theta_p);
-        sin_p    = sinf(theta_p);
-        cos_p    = cosf(theta_p);
+        const int   quadrant = sc.quadrant[p];
+        const float sin_p    = sc.sin_p[p];
+        const float cos_p    = sc.cos_p[p];
 
         for(d = 0; d < dx; d++)
         {
-            // Calculate coordinates
-            xi = -ox - oz;
-            yi = (1 - dx) / 2.0 + d + mov;
+            const float yi = sc.yi[d];
 
             srcx = xi * cos_p - yi * sin_p;
             srcy = xi * sin_p + yi * cos_p;
@@ -198,47 +214,26 @@ project2(const float* objx, const float* objy, int oy, int ox, int oz, float* da
             vx = (srcx - detx) / dv;
             vy = (srcy - dety) / dv;
 
-            calc_coords(ox, oz, xi, yi, sin_p, cos_p, gridx, gridy, coordx, coordy);
+            calc_and_trim_coords(ox, oz, xi, yi, sin_p, cos_p, sc.gridx, sc.gridy,
+                                 &asize, sc.ax, sc.ay, &bsize, sc.bx, sc.by);
+            if(asize + bsize < 2)
+                continue;
 
-            // Merge the (coordx, gridy) and (gridx, coordy)
-            trim_coords(ox, oz, coordx, coordy, gridx, gridy, &asize, ax, ay, &bsize, bx,
-                        by);
+            sort_intersections(quadrant, asize, sc.ax, sc.ay, bsize, sc.bx, sc.by, &csize,
+                               sc.coorx, sc.coory);
+            calc_dist2(ox, oz, csize, sc.coorx, sc.coory, indx, indy, sc.dist);
 
-            // Sort the array of intersection points (ax, ay) and
-            // (bx, by). The new sorted intersection points are
-            // stored in (coorx, coory). Total number of points
-            // are csize.
-            sort_intersections(quadrant, asize, ax, ay, bsize, bx, by, &csize, coorx,
-                               coory);
-
-            // Calculate the distances (dist) between the
-            // intersection points (coorx, coory). Find the
-            // indices of the pixels on the object grid.
-            calc_dist2(ox, oz, csize, coorx, coory, indx, indy, dist);
-
-            // For each slice
             for(s = 0; s < dy; s++)
             {
-                // Calculate simdata
-                calc_simdata2(s, p, d, ox, oz, dt, dx, csize, indx, indy, dist, vx, vy,
-                              objx, objy,
-                              data);  // Output: simulated data
+                calc_simdata2(s, p, d, ox, oz, dt, dx, csize, indx, indy, sc.dist, vx, vy,
+                              objx, objy, data);
             }
         }
     }
 
-    free(gridx);
-    free(gridy);
-    free(coordx);
-    free(coordy);
-    free(ax);
-    free(ay);
-    free(bx);
-    free(by);
-    free(coorx);
-    free(coory);
-    free(dist);
-    free(indi);
+    free(indx);
+    free(indy);
+    recon_scratch_free(&sc);
 }
 
 void
@@ -246,53 +241,36 @@ project3(const float* objx, const float* objy, const float* objz, int oy, int ox
          float* data, int dy, int dt, int dx, const float* center, const float* theta,
          int axis)
 {
+    (void) oy;
     if(dy == 0 || dt == 0 || dx == 0)
         return;
 
-    float* gridx  = (float*) malloc((ox + 1) * sizeof(float));
-    float* gridy  = (float*) malloc((oz + 1) * sizeof(float));
-    float* coordx = (float*) malloc((oz + 1) * sizeof(float));
-    float* coordy = (float*) malloc((ox + 1) * sizeof(float));
-    float* ax     = (float*) malloc((ox + oz + 2) * sizeof(float));
-    float* ay     = (float*) malloc((ox + oz + 2) * sizeof(float));
-    float* bx     = (float*) malloc((ox + oz + 2) * sizeof(float));
-    float* by     = (float*) malloc((ox + oz + 2) * sizeof(float));
-    float* coorx  = (float*) malloc((ox + oz + 2) * sizeof(float));
-    float* coory  = (float*) malloc((ox + oz + 2) * sizeof(float));
-    float* dist   = (float*) malloc((ox + oz + 1) * sizeof(float));
-    int*   indx   = (int*) malloc((ox + oz + 1) * sizeof(int));
-    int*   indy   = (int*) malloc((ox + oz + 1) * sizeof(int));
-    int*   indi   = (int*) malloc((ox + oz + 1) * sizeof(int));
+    recon_scratch sc;
+    int           ok   = recon_scratch_init(&sc, ox, oz, dt, dx);
+    int*          indx = (int*) malloc((size_t) (ox + oz + 2) * sizeof(int));
+    int*          indy = (int*) malloc((size_t) (ox + oz + 2) * sizeof(int));
+    assert(ok && indx != NULL && indy != NULL);
+    (void) ok;
 
-    assert(coordx != NULL && coordy != NULL && ax != NULL && ay != NULL && by != NULL &&
-           bx != NULL && coorx != NULL && coory != NULL && dist != NULL && indi != NULL);
+    // use_double_fmod=1: upstream project3 uses (float)fmod(theta[p], 2*M_PI); required for 0 ULP parity.
+    recon_precompute_angles(theta, dt, 1, sc.quadrant, sc.sin_p, sc.cos_p);
+    // use_double_yi=1: upstream project3 computes yi in double; required for 0 ULP parity.
+    recon_precompute_yi(dx, center[0], 1, sc.yi);
 
-    int   s, p, d;
-    int   quadrant;
-    float theta_p, sin_p, cos_p;
-    float srcx, srcy, detx, dety, dv, vx, vy;
-    float mov, xi, yi;
-    int   asize, bsize, csize;
+    const float xi = (float) (-ox - oz);
+    int         s, p, d;
+    float       srcx, srcy, detx, dety, dv, vx, vy;
+    int         asize, bsize, csize;
 
-    preprocessing(ox, oz, dx, center[0], &mov, gridx,
-                  gridy);  // Outputs: mov, gridx, gridy
-
-    // For each projection angle
     for(p = 0; p < dt; p++)
     {
-        // Calculate the sin and cos values
-        // of the projection angle and find
-        // at which quadrant on the cartesian grid.
-        theta_p  = fmod(theta[p], 2 * M_PI);
-        quadrant = calc_quadrant(theta_p);
-        sin_p    = sinf(theta_p);
-        cos_p    = cosf(theta_p);
+        const int   quadrant = sc.quadrant[p];
+        const float sin_p    = sc.sin_p[p];
+        const float cos_p    = sc.cos_p[p];
 
         for(d = 0; d < dx; d++)
         {
-            // Calculate coordinates
-            xi = -ox - oz;
-            yi = (1 - dx) / 2.0 + d + mov;
+            const float yi = sc.yi[d];
 
             srcx = xi * cos_p - yi * sin_p;
             srcy = xi * sin_p + yi * cos_p;
@@ -303,45 +281,24 @@ project3(const float* objx, const float* objy, const float* objz, int oy, int ox
             vx = (srcx - detx) / dv;
             vy = (srcy - dety) / dv;
 
-            calc_coords(ox, oz, xi, yi, sin_p, cos_p, gridx, gridy, coordx, coordy);
+            calc_and_trim_coords(ox, oz, xi, yi, sin_p, cos_p, sc.gridx, sc.gridy,
+                                 &asize, sc.ax, sc.ay, &bsize, sc.bx, sc.by);
+            if(asize + bsize < 2)
+                continue;
 
-            // Merge the (coordx, gridy) and (gridx, coordy)
-            trim_coords(ox, oz, coordx, coordy, gridx, gridy, &asize, ax, ay, &bsize, bx,
-                        by);
+            sort_intersections(quadrant, asize, sc.ax, sc.ay, bsize, sc.bx, sc.by, &csize,
+                               sc.coorx, sc.coory);
+            calc_dist2(ox, oz, csize, sc.coorx, sc.coory, indx, indy, sc.dist);
 
-            // Sort the array of intersection points (ax, ay) and
-            // (bx, by). The new sorted intersection points are
-            // stored in (coorx, coory). Total number of points
-            // are csize.
-            sort_intersections(quadrant, asize, ax, ay, bsize, bx, by, &csize, coorx,
-                               coory);
-
-            // Calculate the distances (dist) between the
-            // intersection points (coorx, coory). Find the
-            // indices of the pixels on the object grid.
-            calc_dist2(ox, oz, csize, coorx, coory, indx, indy, dist);
-
-            // For each slice
             for(s = 0; s < dy; s++)
             {
-                // Calculate simdata
-                calc_simdata3(s, p, d, ox, oz, dt, dx, csize, indx, indy, dist, vx, vy,
-                              objx, objy, objz, axis,
-                              data);  // Output: simulated data
+                calc_simdata3(s, p, d, ox, oz, dt, dx, csize, indx, indy, sc.dist, vx, vy,
+                              objx, objy, objz, axis, data);
             }
         }
     }
 
-    free(gridx);
-    free(gridy);
-    free(coordx);
-    free(coordy);
-    free(ax);
-    free(ay);
-    free(bx);
-    free(by);
-    free(coorx);
-    free(coory);
-    free(dist);
-    free(indi);
+    free(indx);
+    free(indy);
+    recon_scratch_free(&sc);
 }

@@ -46,158 +46,369 @@
 #include "libtomo/recon.h"
 #include "utils.h"
 
-void
-osem(const float* data, int dy, int dt, int dx, const float* center, const float* theta,
-     float* recon, int ngridx, int ngridy, int num_iter, int num_block,
-     const int* ind_block)
+// Single-pass ordered-subset multiplicative update for small grids (<= 256x256, L2-resident).
+static void
+osem_subset_small(const float* data_s, float* recon_s, float* sum_dist, float* update,
+                  recon_scratch* sc, int ngridx, int ngridy, int dx, int num_block,
+                  const int* ind_block, int subset_start, int subset_end,
+                  int reuse_sum_dist)
 {
-    if(dy == 0 || dt == 0 || dx == 0)
-        return;
+    const size_t plane_len = (size_t) ngridx * (size_t) ngridy;
+    const float  xi        = (float) (-ngridx - ngridy);
 
-    float* gridx    = (float*) malloc((ngridx + 1) * sizeof(float));
-    float* gridy    = (float*) malloc((ngridy + 1) * sizeof(float));
-    float* coordx   = (float*) malloc((ngridy + 1) * sizeof(float));
-    float* coordy   = (float*) malloc((ngridx + 1) * sizeof(float));
-    float* ax       = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    float* ay       = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    float* bx       = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    float* by       = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    float* coorx    = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    float* coory    = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    float* dist     = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    int*   indi     = (int*) malloc((ngridx + ngridy) * sizeof(int));
-    float* simdata  = (float*) malloc((dy * dt * dx) * sizeof(float));
-    float* sum_dist = (float*) malloc((ngridx * ngridy) * sizeof(float));
-    float* update   = (float*) malloc((ngridx * ngridy) * sizeof(float));
-
-    assert(coordx != NULL && coordy != NULL && ax != NULL && ay != NULL && by != NULL &&
-           bx != NULL && coorx != NULL && coory != NULL && dist != NULL && indi != NULL &&
-           simdata != NULL && sum_dist != NULL && update != NULL);
-
-    int       s, q, p, d, i, m, n, os;
-    int       quadrant;
-    float     theta_p, sin_p, cos_p;
-    float     mov, xi, yi;
-    int       asize, bsize, csize;
-    float     upd;
-    int       ind_data, ind_recon;
-    float     sum_dist2;
-    const int blocksize = dt / num_block;
-    const int remainder = dt % num_block;
-    for(i = 0; i < num_iter; i++)
+    if(!reuse_sum_dist)
     {
-        // initialize simdata to zero
-        memset(simdata, 0, dy * dt * dx * sizeof(float));
+        memset(sum_dist, 0, plane_len * sizeof(float));
+    }
+    memset(update, 0, plane_len * sizeof(float));
 
-        // For each slice
-        for(s = 0; s < dy; s++)
+    for(int q = subset_start; q < subset_end; ++q)
+    {
+        const int    p        = (num_block == 1) ? q : ind_block[q];
+        const int    quadrant = sc->quadrant[p];
+        const float  sin_p    = sc->sin_p[p];
+        const float  cos_p    = sc->cos_p[p];
+        const size_t p_off    = (size_t) p * (size_t) dx;
+
+        for(int d = 0; d < dx; ++d)
         {
-            preprocessing(ngridx, ngridy, dx, center[s], &mov, gridx,
-                          gridy);  // Outputs: mov, gridx, gridy
+            int asize, bsize, csize;
+            calc_and_trim_coords(ngridx, ngridy, xi, sc->yi[d], sin_p, cos_p, sc->gridx,
+                                 sc->gridy, &asize, sc->ax, sc->ay, &bsize, sc->bx,
+                                 sc->by);
+            if(asize + bsize < 2)
+                continue;
 
-            // For each ordered-subset num_subset
-            int subset_end = 0;
-            for(os = 0; os < num_block; os++)
+            sort_intersections(quadrant, asize, sc->ax, sc->ay, bsize, sc->bx, sc->by,
+                               &csize, sc->coorx, sc->coory);
+            calc_dist(ngridx, ngridy, csize, sc->coorx, sc->coory, sc->indi, sc->dist);
+
+            const int segs      = csize - 1;
+            float     sim       = 0.0f;
+            float     sum_dist2 = 0.0f;
+            if(!reuse_sum_dist)
             {
-                const int subset_start = subset_end;
-                subset_end = subset_start + blocksize + ((os < remainder) ? 1 : 0);
-                assert(subset_end < dt);
-
-                // initialize sum_dist and update to zero
-                memset(sum_dist, 0, (ngridx * ngridy) * sizeof(float));
-                memset(update, 0, (ngridx * ngridy) * sizeof(float));
-
-                // For each projection angle
-                for(int q = subset_start; q < subset_end; q++)
+                for(int n = 0; n < segs; ++n)
                 {
-                    const int p = (num_block == 1) ? q : ind_block[q];
-
-                    // Calculate the sin and cos values
-                    // of the projection angle and find
-                    // at which quadrant on the cartesian grid.
-                    theta_p  = fmodf(theta[p], 2.0f * (float) M_PI);
-                    quadrant = calc_quadrant(theta_p);
-                    sin_p    = sinf(theta_p);
-                    cos_p    = cosf(theta_p);
-
-                    // For each detector pixel
-                    for(d = 0; d < dx; d++)
-                    {
-                        // Calculate coordinates
-                        xi = -ngridx - ngridy;
-                        yi = 0.5f * (1 - dx) + d + mov;
-                        calc_coords(ngridx, ngridy, xi, yi, sin_p, cos_p, gridx, gridy,
-                                    coordx, coordy);
-
-                        // Merge the (coordx, gridy) and (gridx, coordy)
-                        trim_coords(ngridx, ngridy, coordx, coordy, gridx, gridy, &asize,
-                                    ax, ay, &bsize, bx, by);
-
-                        // Sort the array of intersection points (ax, ay) and
-                        // (bx, by). The new sorted intersection points are
-                        // stored in (coorx, coory). Total number of points
-                        // are csize.
-                        sort_intersections(quadrant, asize, ax, ay, bsize, bx, by, &csize,
-                                           coorx, coory);
-
-                        // Calculate the distances (dist) between the
-                        // intersection points (coorx, coory). Find the
-                        // indices of the pixels on the reconstruction grid.
-                        calc_dist(ngridx, ngridy, csize, coorx, coory, indi, dist);
-
-                        // Calculate simdata
-                        calc_simdata(s, p, d, ngridx, ngridy, dt, dx, csize, indi, dist,
-                                     recon,
-                                     simdata);  // Output: simdata
-
-                        // Calculate dist*dist
-                        sum_dist2 = 0.0f;
-                        for(n = 0; n < csize - 1; n++)
-                        {
-                            sum_dist2 += dist[n] * dist[n];
-                            sum_dist[indi[n]] += dist[n];
-                        }
-
-                        // Update
-                        if(sum_dist2 != 0.0f)
-                        {
-                            ind_data = d + p * dx + s * dt * dx;
-                            upd      = data[ind_data] / simdata[ind_data];
-                            for(n = 0; n < csize - 1; n++)
-                            {
-                                update[indi[n]] += upd * dist[n];
-                            }
-                        }
-                    }
+                    const int   idx = sc->indi[n];
+                    const float dn  = sc->dist[n];
+                    sim += recon_s[idx] * dn;
+                    sum_dist2 += dn * dn;
+                    sum_dist[idx] += dn;
                 }
-
-                m = 0;
-                for(n = 0; n < ngridx * ngridy; n++)
+            }
+            else
+            {
+                for(int n = 0; n < segs; ++n)
                 {
-                    if(sum_dist[n] != 0.0f)
-                    {
-                        ind_recon = s * ngridx * ngridy;
-                        recon[m + ind_recon] *= update[m] / sum_dist[n];
-                    }
-                    m++;
+                    const float dn = sc->dist[n];
+                    sim += recon_s[sc->indi[n]] * dn;
+                    sum_dist2 += dn * dn;
+                }
+            }
+
+            if(sum_dist2 != 0.0f)
+            {
+                const float upd = data_s[p_off + (size_t) d] / sim;
+                for(int n = 0; n < segs; ++n)
+                {
+                    update[sc->indi[n]] += upd * sc->dist[n];
                 }
             }
         }
     }
 
-    free(gridx);
-    free(gridy);
-    free(coordx);
-    free(coordy);
-    free(ax);
-    free(ay);
-    free(bx);
-    free(by);
-    free(coorx);
-    free(coory);
-    free(dist);
-    free(indi);
-    free(simdata);
-    free(sum_dist);
-    free(update);
+    for(size_t m = 0; m < plane_len; ++m)
+    {
+        if(sum_dist[m] != 0.0f)
+        {
+            recon_s[m] *= update[m] / sum_dist[m];
+        }
+    }
+}
+
+// Two-pass L2-tiled ordered-subset multiplicative update for large grids (> 256x256):
+//   Pass 1: 32x32 page-blocked forward projection (exact ray order -> 0 ULP).
+//   Pass 2: 256x256 L2-resident tiled backprojection + immediate recon_blk update
+//           (eliminates full-image 70.8 MB sum_dist + update arrays & 256 MiB cache).
+static void
+osem_subset_tiled(const float* data_s, float* recon_blk, float* tile_sum,
+                  float* tile_upd, float* upd_val, unsigned char* upd_valid,
+                  recon_scratch* sc, int ngridx, int ngridy, int nby, int dx,
+                  int num_block, const int* ind_block, int subset_start, int subset_end)
+{
+    const float xi  = (float) (-ngridx - ngridy);
+    const float yi0 = sc->yi[0];
+
+    // Pass 1: forward projection on 32x32 page-blocked recon_blk
+    for(int q = subset_start; q < subset_end; ++q)
+    {
+        const int    p        = (num_block == 1) ? q : ind_block[q];
+        const int    quadrant = sc->quadrant[p];
+        const float  sin_p    = sc->sin_p[p];
+        const float  cos_p    = sc->cos_p[p];
+        const size_t p_off    = (size_t) p * (size_t) dx;
+        const size_t q_off    = (size_t) (q - subset_start) * (size_t) dx;
+
+        for(int d = 0; d < dx; ++d)
+        {
+            const size_t qr = q_off + (size_t) d;
+            int          asize, bsize, csize;
+            calc_and_trim_coords(ngridx, ngridy, xi, sc->yi[d], sin_p, cos_p, sc->gridx,
+                                 sc->gridy, &asize, sc->ax, sc->ay, &bsize, sc->bx,
+                                 sc->by);
+            if(asize + bsize < 2)
+            {
+                upd_valid[qr] = 0;
+                continue;
+            }
+
+            sort_intersections(quadrant, asize, sc->ax, sc->ay, bsize, sc->bx, sc->by,
+                               &csize, sc->coorx, sc->coory);
+            calc_dist_blk32(ngridx, ngridy, nby, csize, sc->coorx, sc->coory, sc->indi,
+                            sc->dist);
+
+            const int segs      = csize - 1;
+            float     sim       = 0.0f;
+            float     sum_dist2 = 0.0f;
+            for(int n = 0; n < segs; ++n)
+            {
+                const float dn = sc->dist[n];
+                sim += recon_blk[sc->indi[n]] * dn;
+                sum_dist2 += dn * dn;
+            }
+
+            if(sum_dist2 != 0.0f)
+            {
+                upd_val[qr]   = data_s[p_off + (size_t) d] / sim;
+                upd_valid[qr] = 1;
+            }
+            else
+            {
+                upd_valid[qr] = 0;
+            }
+        }
+    }
+
+    // Pass 2: 2D-tiled backprojection + immediate multiplicative update into recon_blk
+    for(int tx = 0; tx < ngridx; tx += RECON_TILE_DIM)
+    {
+        const int tx_end =
+            (tx + RECON_TILE_DIM < ngridx) ? (tx + RECON_TILE_DIM) : ngridx;
+        const int th = tx_end - tx;
+
+        for(int ty = 0; ty < ngridy; ty += RECON_TILE_DIM)
+        {
+            const int    ty_end =
+                (ty + RECON_TILE_DIM < ngridy) ? (ty + RECON_TILE_DIM) : ngridy;
+            const int    tw       = ty_end - ty;
+            const size_t tile_len = (size_t) th * (size_t) tw;
+
+            memset(tile_sum, 0, tile_len * sizeof(float));
+            memset(tile_upd, 0, tile_len * sizeof(float));
+
+            for(int q = subset_start; q < subset_end; ++q)
+            {
+                const int    p        = (num_block == 1) ? q : ind_block[q];
+                const int    quadrant = sc->quadrant[p];
+                const float  sin_p    = sc->sin_p[p];
+                const float  cos_p    = sc->cos_p[p];
+                const size_t q_off    = (size_t) (q - subset_start) * (size_t) dx;
+
+                int m_lo, m_hi, n_lo, n_hi, d_lo, d_hi;
+                recon_tile_det_range(ngridx, ngridy, tx, tx_end, ty, ty_end, sin_p, cos_p,
+                                     sc->gridx, sc->gridy, yi0, dx, &m_lo, &m_hi, &n_lo,
+                                     &n_hi, &d_lo, &d_hi);
+
+                for(int d = d_lo; d < d_hi; ++d)
+                {
+                    int asize, bsize, csize;
+                    calc_and_trim_coords_sub(ngridx, ngridy, m_lo, m_hi, n_lo, n_hi, xi,
+                                             sc->yi[d], sin_p, cos_p, sc->gridx,
+                                             sc->gridy, &asize, sc->ax, sc->ay, &bsize,
+                                             sc->bx, sc->by);
+                    if(asize + bsize < 2)
+                        continue;
+
+                    sort_intersections(quadrant, asize, sc->ax, sc->ay, bsize, sc->bx,
+                                       sc->by, &csize, sc->coorx, sc->coory);
+                    const int segs =
+                        calc_dist_tile(ngridx, ngridy, tx, tx_end, ty, ty_end, csize,
+                                       sc->coorx, sc->coory, sc->indi, sc->dist);
+                    if(segs == 0)
+                        continue;
+
+                    const size_t qr = q_off + (size_t) d;
+                    if(upd_valid[qr])
+                    {
+                        const float upd = upd_val[qr];
+                        for(int n = 0; n < segs; ++n)
+                        {
+                            const int   idx = sc->indi[n];
+                            const float dn  = sc->dist[n];
+                            tile_sum[idx] += dn;
+                            tile_upd[idx] += upd * dn;
+                        }
+                    }
+                    else
+                    {
+                        for(int n = 0; n < segs; ++n)
+                        {
+                            tile_sum[sc->indi[n]] += sc->dist[n];
+                        }
+                    }
+                }
+            }
+
+            for(int lx = 0; lx < th; ++lx)
+            {
+                const int    ix     = tx + lx;
+                const size_t bx_off = (size_t) (ix >> 5) * (size_t) nby;
+                const size_t lx_off = (size_t) (ix & 31) << 5;
+                const float* ts_row = tile_sum + (size_t) lx * (size_t) tw;
+                const float* tu_row = tile_upd + (size_t) lx * (size_t) tw;
+                for(int ly = 0; ly < tw; ++ly)
+                {
+                    const float sd = ts_row[ly];
+                    if(sd != 0.0f)
+                    {
+                        const int    iy   = ty + ly;
+                        const size_t bidx = (((bx_off + (size_t) (iy >> 5)) << 10) |
+                                             lx_off | (size_t) (iy & 31));
+                        recon_blk[bidx] *= tu_row[ly] / sd;
+                    }
+                }
+            }
+        }
+    }
+}
+
+void
+osem(const float* data, int dy, int dt, int dx, const float* center, const float* theta,
+     float* recon, int ngridx, int ngridy, int num_iter, int num_block,
+     const int* ind_block)
+{
+    if(dy == 0 || dt == 0 || dx == 0 || num_iter <= 0)
+        return;
+
+    const size_t  plane_len  = (size_t) ngridx * (size_t) ngridy;
+    const size_t  sino_plane = (size_t) dt * (size_t) dx;
+    const size_t  tile_cap   = (size_t) RECON_TILE_DIM * (size_t) RECON_TILE_DIM;
+    const int     use_tiling = (plane_len > tile_cap);
+    const int     blocksize  = dt / num_block;
+    const int     remainder  = dt % num_block;
+    recon_scratch sc;
+    int           ok = recon_scratch_init(&sc, ngridx, ngridy, dt, dx);
+    assert(ok);
+    (void) ok;
+
+    // use_double_fmod=0: upstream osem uses float fmodf(theta[p], 2*pi); required for 0 ULP parity.
+    recon_precompute_angles(theta, dt, 0, sc.quadrant, sc.sin_p, sc.cos_p);
+
+    if(!use_tiling)
+    {
+        float* sum_dist = (float*) malloc(plane_len * sizeof(float));
+        float* update   = (float*) malloc(plane_len * sizeof(float));
+        assert(sum_dist != NULL && update != NULL);
+
+        int   has_yi       = 0;
+        int   has_sum_dist = 0;
+        float last_center  = 0.0f;
+
+        for(int s = 0; s < dy; ++s)
+        {
+            if(!has_yi || center[s] != last_center)
+            {
+                // use_double_yi=0: upstream osem computes yi in float; required for 0 ULP parity.
+                recon_precompute_yi(dx, center[s], 0, sc.yi);
+                last_center  = center[s];
+                has_yi       = 1;
+                has_sum_dist = 0;
+            }
+
+            float*       recon_s = recon + (size_t) s * plane_len;
+            const float* data_s  = data + (size_t) s * sino_plane;
+
+            for(int i = 0; i < num_iter; ++i)
+            {
+                int subset_end = 0;
+                for(int os = 0; os < num_block; ++os)
+                {
+                    const int subset_start = subset_end;
+                    subset_end = subset_start + blocksize + ((os < remainder) ? 1 : 0);
+                    assert(subset_end < dt);
+
+                    const int reuse_sum_dist = (num_block == 1 && has_sum_dist);
+                    osem_subset_small(data_s, recon_s, sum_dist, update, &sc, ngridx,
+                                      ngridy, dx, num_block, ind_block, subset_start,
+                                      subset_end, reuse_sum_dist);
+                }
+                if(num_block == 1)
+                    has_sum_dist = 1;
+            }
+        }
+
+        free(sum_dist);
+        free(update);
+    }
+    else
+    {
+        const int      nbx            = (ngridx + 31) >> 5;
+        const int      nby            = (ngridy + 31) >> 5;
+        const size_t   blk_plane      = (size_t) nbx * (size_t) nby * 1024u;
+        const size_t   max_subset_len = (size_t) blocksize + (remainder > 0 ? 1u : 0u);
+        const size_t   max_subset_ray = max_subset_len * (size_t) dx;
+        float*         recon_blk      = (float*) malloc(blk_plane * sizeof(float));
+        float*         tile_sum       = (float*) malloc(tile_cap * sizeof(float));
+        float*         tile_upd       = (float*) malloc(tile_cap * sizeof(float));
+        float*         upd_val        = (float*) malloc(max_subset_ray * sizeof(float));
+        unsigned char* upd_valid =
+            (unsigned char*) malloc(max_subset_ray * sizeof(unsigned char));
+        assert(recon_blk != NULL && tile_sum != NULL && tile_upd != NULL &&
+               upd_val != NULL && upd_valid != NULL);
+
+        int   has_yi      = 0;
+        float last_center = 0.0f;
+
+        for(int s = 0; s < dy; ++s)
+        {
+            if(!has_yi || center[s] != last_center)
+            {
+                // use_double_yi=0: upstream osem computes yi in float; required for 0 ULP parity.
+                recon_precompute_yi(dx, center[s], 0, sc.yi);
+                last_center = center[s];
+                has_yi      = 1;
+            }
+
+            float*       recon_s = recon + (size_t) s * plane_len;
+            const float* data_s  = data + (size_t) s * sino_plane;
+
+            recon_pack_blk32(recon_s, recon_blk, ngridx, ngridy);
+
+            for(int i = 0; i < num_iter; ++i)
+            {
+                int subset_end = 0;
+                for(int os = 0; os < num_block; ++os)
+                {
+                    const int subset_start = subset_end;
+                    subset_end = subset_start + blocksize + ((os < remainder) ? 1 : 0);
+                    assert(subset_end < dt);
+
+                    osem_subset_tiled(data_s, recon_blk, tile_sum, tile_upd, upd_val,
+                                      upd_valid, &sc, ngridx, ngridy, nby, dx, num_block,
+                                      ind_block, subset_start, subset_end);
+                }
+            }
+
+            recon_unpack_blk32(recon_blk, recon_s, ngridx, ngridy);
+        }
+
+        free(upd_valid);
+        free(upd_val);
+        free(tile_upd);
+        free(tile_sum);
+        free(recon_blk);
+    }
+
+    recon_scratch_free(&sc);
 }
