@@ -48,95 +48,64 @@ void
 fbp(const float* data, int dy, int dt, int dx, const float* center, const float* theta,
     float* recon, int ngridx, int ngridy, const char* fname, const float* filter_par)
 {
-    if(dy == 0 || dt == 0 || dx == 0)
+    (void) fname;
+    (void) filter_par;
+
+    if(dy <= 0 || dt <= 0 || dx <= 0 || ngridx <= 0 || ngridy <= 0)
         return;
 
-    float* gridx  = (float*) malloc((ngridx + 1) * sizeof(float));
-    float* gridy  = (float*) malloc((ngridy + 1) * sizeof(float));
-    float* coordx = (float*) malloc((ngridy + 1) * sizeof(float));
-    float* coordy = (float*) malloc((ngridx + 1) * sizeof(float));
-    float* ax     = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    float* ay     = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    float* bx     = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    float* by     = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    float* coorx  = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    float* coory  = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    float* dist   = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    int*   indi   = (int*) malloc((ngridx + ngridy) * sizeof(int));
+    tomo_angle_table tbl;
+    int              ok       = tomo_angle_table_init(&tbl, theta, dt, 0);
+    double*          u0       = (double*) malloc((size_t) dt * sizeof(double));
+    float*           tile_buf = (float*) malloc((size_t) TOMO_TILE_ELEMS * sizeof(float));
 
-    assert(coordx != NULL && coordy != NULL && ax != NULL && ay != NULL && by != NULL &&
-           bx != NULL && coorx != NULL && coory != NULL && dist != NULL && indi != NULL);
+    assert(ok && u0 != NULL && tile_buf != NULL);
+    (void) ok;
 
-    int   s, p, d, n;
-    int   quadrant;
-    float theta_p, sin_p, cos_p;
-    float mov, xi, yi;
-    int   asize, bsize, csize;
-    int   ind_data, ind_recon;
+    const size_t plane_len  = (size_t) ngridx * (size_t) ngridy;
+    const size_t sino_plane = (size_t) dt * (size_t) dx;
 
-    // For each slice
-    for(s = 0; s < dy; s++)
+    int s = 0;
+    while(s < dy)
     {
-        preprocessing(ngridx, ngridy, dx, center[s], &mov, gridx,
-                      gridy);  // Outputs: mov, gridx, gridy
+        const float cur_center = center[s];
+        tomo_compute_u0(u0, &tbl, ngridx, ngridy, dt, dx, cur_center, 0);
 
-        // For each projection angle
-        for(p = 0; p < dt; p++)
+        int s_end = s + 1;
+        while(s_end < dy && center[s_end] == cur_center)
         {
-            // Calculate the sin and cos values
-            // of the projection angle and find
-            // at which quadrant on the cartesian grid.
-            theta_p  = fmodf(theta[p], 2.0f * (float) M_PI);
-            quadrant = calc_quadrant(theta_p);
-            sin_p    = sinf(theta_p);
-            cos_p    = cosf(theta_p);
-
-            // For each detector pixel
-            for(d = 0; d < dx; d++)
-            {
-                // Calculate coordinates
-                xi = -ngridx - ngridy;
-                yi = 0.5f * (1 - dx) + d + mov;
-                calc_coords(ngridx, ngridy, xi, yi, sin_p, cos_p, gridx, gridy, coordx,
-                            coordy);
-
-                // Merge the (coordx, gridy) and (gridx, coordy)
-                trim_coords(ngridx, ngridy, coordx, coordy, gridx, gridy, &asize, ax, ay,
-                            &bsize, bx, by);
-
-                // Sort the array of intersection points (ax, ay) and
-                // (bx, by). The new sorted intersection points are
-                // stored in (coorx, coory). Total number of points
-                // are csize.
-                sort_intersections(quadrant, asize, ax, ay, bsize, bx, by, &csize, coorx,
-                                   coory);
-
-                // Calculate the distances (dist) between the
-                // intersection points (coorx, coory). Find the
-                // indices of the pixels on the reconstruction grid.
-                calc_dist(ngridx, ngridy, csize, coorx, coory, indi, dist);
-
-                // Update
-                ind_recon = s * ngridx * ngridy;
-                ind_data  = d + p * dx + s * dt * dx;
-                for(n = 0; n < csize - 1; n++)
-                {
-                    recon[indi[n] + ind_recon] += data[ind_data] * dist[n];
-                }
-            }
+            ++s_end;
         }
+
+        int sb = s;
+        while(sb + 4 <= s_end)
+        {
+            tomo_backproj_add_slices4_exact(data + (size_t) sb * sino_plane, sino_plane,
+                                            dx, dt, &tbl, u0,
+                                            recon + (size_t) sb * plane_len, plane_len,
+                                            ngridx, ngridy, tile_buf);
+            sb += 4;
+        }
+        if(sb + 2 <= s_end)
+        {
+            tomo_backproj_add_slices2_exact(data + (size_t) sb * sino_plane, sino_plane,
+                                            dx, dt, &tbl, u0,
+                                            recon + (size_t) sb * plane_len, plane_len,
+                                            ngridx, ngridy, tile_buf);
+            sb += 2;
+        }
+        if(sb < s_end)
+        {
+            tomo_backproj_add_slice_exact(data + (size_t) sb * sino_plane, 0, dx, 0, dt,
+                                          NULL, &tbl, u0,
+                                          recon + (size_t) sb * plane_len, ngridx, ngridy,
+                                          tile_buf);
+        }
+
+        s = s_end;
     }
 
-    free(gridx);
-    free(gridy);
-    free(coordx);
-    free(coordy);
-    free(ax);
-    free(ay);
-    free(bx);
-    free(by);
-    free(coorx);
-    free(coory);
-    free(dist);
-    free(indi);
+    free(tile_buf);
+    free(u0);
+    tomo_angle_table_free(&tbl);
 }

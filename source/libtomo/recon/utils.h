@@ -45,7 +45,18 @@
 
 #include <assert.h>
 #include <math.h>
+#include <stddef.h>
 #include <stdlib.h>
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 199901L
+#    define TOMO_RESTRICT restrict
+#elif defined(_MSC_VER)
+#    define TOMO_RESTRICT __restrict
+#elif defined(__GNUC__) || defined(__clang__)
+#    define TOMO_RESTRICT __restrict__
+#else
+#    define TOMO_RESTRICT
+#endif
 
 #define _USE_MATH_DEFINES
 #ifndef M_PI
@@ -101,4 +112,124 @@ void DLL
                    const int* indx, const int* indy, const float* dist, float vx, float vy,
                    const float* modelx, const float* modely, const float* modelz, int axis,
                    float* simdata);
+
+/*
+ * Internal exact closed-form Siddon forward-projection and L1-tiled
+ * backprojection helpers. All tile buffers (32x128 = 16 KiB) are heap-allocated
+ * once per call so every entry point keeps its thread stack frame well below 4 KiB.
+ *
+ * Note on use_double_fmod / use_double_yi: upstream project() reduces theta and
+ * computes yi in double precision, whereas fbp()/art()/bart()/osem() and the
+ * regularized iterative routines use float32 fmodf/yi. Both variants are retained
+ * so each routine matches its upstream angle/detector conventions.
+ */
+
+#define TOMO_TILE_H 32
+#define TOMO_TILE_W 128
+#define TOMO_TILE_ELEMS (TOMO_TILE_H * TOMO_TILE_W)
+
+typedef struct
+{
+    void*   storage;
+    double* sin_d;
+    double* cos_d;
+    float*  h;
+    float*  h_over_a;
+    float*  inv_a;
+    float*  inv_b;
+    float*  inv_ab;
+    int*    is_cos_major;
+    int     has_sin_major;
+} tomo_angle_table;
+
+int
+tomo_angle_table_init(tomo_angle_table* tbl, const float* theta, int dt,
+                      int use_double_fmod);
+
+void
+tomo_angle_table_free(tomo_angle_table* tbl);
+
+double
+tomo_compute_yi0(int dx, float center, int use_double_yi);
+
+void
+tomo_compute_u0(double* TOMO_RESTRICT u0, const tomo_angle_table* tbl, int ngridx,
+                int ngridy, int dt, int dx, float center, int use_double_yi);
+
+void
+tomo_transpose_blocked32(const float* TOMO_RESTRICT src, float* TOMO_RESTRICT dst, int ox,
+                         int oz);
+
+/*
+ * Row-streaming major-axis exact Siddon forward projection for one 2D slice.
+ * For angle index q in [subset_start, subset_end), p = (ind_block ? ind_block[q] : q):
+ *   if sim_indexed_by_q != 0, writes to sim_out[(q - subset_start) * dx + d]
+ *   else accumulates (+=) into sim_out[p * dx + d].
+ * If sd2_out != NULL, writes sum(w^2) to sd2_out[(q - subset_start) * dx + d]
+ * (or sd2_out[p * dx + d] when sim_indexed_by_q == 0).
+ */
+void
+tomo_forward_slice_exact(const float* TOMO_RESTRICT img, float* TOMO_RESTRICT img_t,
+                         int ngridx, int ngridy, int dx, int subset_start, int subset_end,
+                         const int* ind_block, const tomo_angle_table* tbl,
+                         const double* u0, int sim_indexed_by_q,
+                         float* TOMO_RESTRICT sim_out, float* TOMO_RESTRICT sd2_out);
+
+/*
+ * Pixel-driven L1-tiled (32x128) exact closed-form Siddon backprojection:
+ *   recon[ix, iy] += sum_{q in [subset_start, subset_end)} w * sino_q[d]
+ * Caller supplies heap-allocated tile_buf of at least TOMO_TILE_ELEMS floats.
+ */
+void
+tomo_backproj_add_slice_exact(const float* TOMO_RESTRICT sino, int sino_indexed_by_q,
+                              int dx, int subset_start, int subset_end,
+                              const int* ind_block, const tomo_angle_table* tbl,
+                              const double* u0, float* TOMO_RESTRICT recon, int ngridx,
+                              int ngridy, float* TOMO_RESTRICT tile_buf);
+
+/*
+ * Equal-center multi-slice L1-tiled exact closed-form Siddon backprojection
+ * reusing the same TOMO_TILE_ELEMS (16 KiB) tile_buf across 2 (16x128 each)
+ * or 4 (8x128 each) consecutive equal-center slices.
+ */
+void
+tomo_backproj_add_slices2_exact(const float* TOMO_RESTRICT sino, size_t sino_plane,
+                                int dx, int dt, const tomo_angle_table* tbl,
+                                const double* u0, float* TOMO_RESTRICT recon,
+                                size_t plane_len, int ngridx, int ngridy,
+                                float* TOMO_RESTRICT tile_buf);
+
+void
+tomo_backproj_add_slices4_exact(const float* TOMO_RESTRICT sino, size_t sino_plane,
+                                int dx, int dt, const tomo_angle_table* tbl,
+                                const double* u0, float* TOMO_RESTRICT recon,
+                                size_t plane_len, int ngridx, int ngridy,
+                                float* TOMO_RESTRICT tile_buf);
+
+/*
+ * Pixel-driven L1-tiled (32x128, 32 KiB) exact closed-form Siddon backprojection
+ * computing both tile_upd and tile_sum in L1 (zero full-plane sum_dist/update):
+ *   mode == 0 (BART/SIRT): recon[k] += tile_upd[k] / tile_sum[k] (if tile_sum != 0)
+ *   mode == 1 (OSEM/MLEM): recon[k] *= tile_upd[k] / tile_sum[k] (if tile_sum != 0)
+ */
+void
+tomo_backproj_norm_slice_exact(const float* TOMO_RESTRICT sino, int sino_indexed_by_q,
+                               int dx, int subset_start, int subset_end,
+                               const int* ind_block, const tomo_angle_table* tbl,
+                               const double* u0, float* TOMO_RESTRICT recon, int ngridx,
+                               int ngridy, int mode, float* TOMO_RESTRICT tile_upd,
+                               float* TOMO_RESTRICT tile_sum);
+
+/*
+ * Pixel-driven L1-tiled (32x128) exact closed-form Siddon backprojection
+ * writing both backprojection (out_bp) and weight sum (out_sum) for OSPML.
+ */
+void
+tomo_backproj_pair_slice_exact(const float* TOMO_RESTRICT sino, int sino_indexed_by_q,
+                               int dx, int subset_start, int subset_end,
+                               const int* ind_block, const tomo_angle_table* tbl,
+                               const double* u0, float* TOMO_RESTRICT out_bp,
+                               float* TOMO_RESTRICT out_sum, int ngridx, int ngridy,
+                               float* TOMO_RESTRICT tile_upd,
+                               float* TOMO_RESTRICT tile_sum);
 
