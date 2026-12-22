@@ -49,6 +49,9 @@ void
 vector(const float* data, int dy, int dt, int dx, const float* center, const float* theta,
        float* recon1, float* recon2, int ngridx, int ngridy, int num_iter)
 {
+    if(dy <= 0 || dt <= 0 || dx <= 0 || ngridx <= 0 || ngridy <= 0)
+        return;
+
     float* gridx  = (float*) malloc((ngridx + 1) * sizeof(float));
     float* gridy  = (float*) malloc((ngridy + 1) * sizeof(float));
     float* coordx = (float*) malloc((ngridy + 1) * sizeof(float));
@@ -207,6 +210,11 @@ vector2(const float* data1, const float* data2, int dy, int dt, int dx,
         const float* theta2, float* recon1, float* recon2, float* recon3, int ngridx,
         int ngridy, int num_iter, int axis1, int axis2)
 {
+    (void) center2;
+    (void) theta2;
+    if(dy <= 0 || dt <= 0 || dx <= 0 || ngridx <= 0 || ngridy <= 0)
+        return;
+
     float* gridx  = (float*) malloc((ngridx + 1) * sizeof(float));
     float* gridy  = (float*) malloc((ngridy + 1) * sizeof(float));
     float* coordx = (float*) malloc((ngridy + 1) * sizeof(float));
@@ -477,6 +485,13 @@ vector3(const float* data1, const float* data2, const float* data3, int dy, int 
         float* recon2, float* recon3, int ngridx, int ngridy, int num_iter, int axis1,
         int axis2, int axis3)
 {
+    (void) center2;
+    (void) center3;
+    (void) theta2;
+    (void) theta3;
+    if(dy <= 0 || dt <= 0 || dx <= 0 || ngridx <= 0 || ngridy <= 0)
+        return;
+
     float* gridx  = (float*) malloc((ngridx + 1) * sizeof(float));
     float* gridy  = (float*) malloc((ngridy + 1) * sizeof(float));
     float* coordx = (float*) malloc((ngridy + 1) * sizeof(float));
