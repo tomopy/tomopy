@@ -105,6 +105,37 @@ class ReconstructionAlgorithmTestCase(unittest.TestCase):
                         read_file('fbp.npy'),
                         rtol=1e-2)
 
+    def test_fbp_filter_name_affects_output(self):
+        # Regression test for #663: fbp used to ignore filter_name and
+        # produce byte-identical output for every filter. Each distinct
+        # filter must now produce a distinct reconstruction.
+        results = {
+            name: recon(self.prj, self.ang,
+                        algorithm='fbp', filter_name=name)
+            for name in ('ramlak', 'shepp', 'parzen', 'butterworth', 'none')
+        }
+        names = list(results)
+        for i, a in enumerate(names):
+            for b in names[i + 1:]:
+                assert not np.array_equal(results[a], results[b]), (
+                    f"fbp output identical for filters {a!r} and {b!r}")
+
+    def test_fbp_per_filter_baseline(self):
+        # Pin each filter's output against a stored baseline so a silent
+        # regression in a single filter's formula is caught, not just the
+        # byte-identical-to-every-other-filter case. The tolerance has a
+        # small atol floor so a handful of pixels whose absolute value is
+        # near zero (where any FP rounding noise becomes huge in relative
+        # terms) don't spuriously fail across different FFT backends.
+        for name in ('none', 'ramlak', 'shepp', 'cosine', 'hann',
+                     'hamming', 'parzen', 'butterworth'):
+            assert_allclose(
+                recon(self.prj, self.ang,
+                      algorithm='fbp', filter_name=name),
+                read_file(f'fbp_{name}.npy'),
+                rtol=1e-2, atol=1e-4,
+                err_msg=f"fbp output drifted for filter {name!r}")
+
     def test_gridrec_custom(self):
         assert_allclose(
             recon(self.prj, self.ang, algorithm='gridrec', filter_name='none'),

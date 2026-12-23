@@ -79,7 +79,16 @@ jobs:
         use.cuda: 'ON'
     maxParallel: 4
   steps:
-  - bash: echo "##vso[task.prependpath]$CONDA/bin"
+  # ubuntu-latest no longer ships Miniconda preinstalled at $CONDA, so install
+  # it explicitly (mirroring the macOS job below).
+  - script: |
+      mkdir -p ~/miniconda
+      curl -sSL https://repo.anaconda.com/miniconda/Miniconda3-py39_24.5.0-0-Linux-x86_64.sh -o ~/miniconda/miniconda.sh
+      bash ~/miniconda/miniconda.sh -b -u -p ~/miniconda
+      rm ~/miniconda/miniconda.sh
+      ~/miniconda/bin/conda init bash
+    displayName: Install miniconda in runner
+  - bash: echo "##vso[task.prependpath]$HOME/miniconda/bin"
     displayName: Add conda to PATH
   - script: |
       conda env create -n tomopy --quiet -f envs/linux-$(python.version).yml --solver=libmamba
@@ -158,7 +167,16 @@ jobs:
         use.cuda: 'OFF'
     maxParallel: 4
   steps:
-  - powershell: Write-Host "##vso[task.prependpath]$env:CONDA\Scripts"
+  # The preinstalled $CONDA on windows-latest ships a conda version whose
+  # libmamba solve on envs/win-310.yml exceeds Azure's 1h job timeout.
+  # Install a known-good Miniconda explicitly, matching the Linux/macOS jobs.
+  # NOTE: Miniconda's /D= argument must be the last argument and unquoted.
+  - script: |
+      curl -sSL https://repo.anaconda.com/miniconda/Miniconda3-py39_24.5.0-0-Windows-x86_64.exe -o %TEMP%\miniconda.exe
+      start /wait "" %TEMP%\miniconda.exe /S /AddToPath=0 /RegisterPython=0 /D=C:\Miniconda3
+      del %TEMP%\miniconda.exe
+    displayName: Install miniconda in runner
+  - powershell: Write-Host "##vso[task.prependpath]C:\Miniconda3\Scripts"
     displayName: Add conda to PATH
   - script: |
       conda config --add channels conda-forge
