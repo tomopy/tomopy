@@ -203,8 +203,10 @@ static int
 calc_and_trim_subaxis(int idx_lo, int idx_hi, const float* TOMO_RESTRICT grid,
                       float slope, float inv_slope, float src_in, float src_out,
                       float bound_lo, float bound_hi, float* TOMO_RESTRICT out_c,
-                      float* TOMO_RESTRICT out_g)
+                      float* TOMO_RESTRICT out_g, const float** out_g_ptr)
 {
+    if(out_g_ptr != NULL)
+        *out_g_ptr = out_g;
     if(idx_lo > idx_hi || !(bound_lo <= bound_hi) || !isfinite(slope))
         return 0;
 
@@ -448,21 +450,34 @@ calc_and_trim_subaxis(int idx_lo, int idx_hi, const float* TOMO_RESTRICT grid,
 
     const int                  len = hi - lo + 1;
     const float* TOMO_RESTRICT gp  = grid + lo;
-#pragma omp simd
-    for(int k = 0; k < len; ++k)
+    if(out_g_ptr != NULL)
     {
-        float g  = gp[k];
-        out_c[k] = slope * (g - src_in) + src_out;
-        out_g[k] = g;
+        *out_g_ptr = gp;
+#pragma omp simd
+        for(int k = 0; k < len; ++k)
+        {
+            out_c[k] = slope * (gp[k] - src_in) + src_out;
+        }
+    }
+    else
+    {
+#pragma omp simd
+        for(int k = 0; k < len; ++k)
+        {
+            float g  = gp[k];
+            out_c[k] = slope * (g - src_in) + src_out;
+            out_g[k] = g;
+        }
     }
     return len;
 }
 
 void
-calc_and_trim_coords_sub(int ry, int rz, int m_lo, int m_hi, int n_lo, int n_hi, float xi,
-                         float yi, float sin_p, float cos_p, const float* gridx,
-                         const float* gridy, int* asize, float* ax, float* ay, int* bsize,
-                         float* bx, float* by)
+calc_and_trim_coords_sub_fast(int ry, int rz, int m_lo, int m_hi, int n_lo, int n_hi,
+                              float xi, float yi, float sin_p, float cos_p,
+                              const float* gridx, const float* gridy, int* asize,
+                              float* ax, float* ay_buf, const float** ay_out, int* bsize,
+                              float* bx_buf, const float** bx_out, float* by)
 {
     const float srcx   = xi * cos_p - yi * sin_p;
     const float srcy   = xi * sin_p + yi * cos_p;
@@ -482,9 +497,30 @@ calc_and_trim_coords_sub(int ry, int rz, int m_lo, int m_hi, int n_lo, int n_hi,
     const float by_hi = (gridy[n_hi] < gy_le) ? gridy[n_hi] : gy_le;
 
     *asize = calc_and_trim_subaxis(n_lo, n_hi, gridy, islope, slope, srcy, srcx, bx_lo,
-                                   bx_hi, ax, ay);
+                                   bx_hi, ax, ay_buf, ay_out);
     *bsize = calc_and_trim_subaxis(m_lo, m_hi, gridx, slope, islope, srcx, srcy, by_lo,
-                                   by_hi, by, bx);
+                                   by_hi, by, bx_buf, bx_out);
+}
+
+void
+calc_and_trim_coords_fast(int ry, int rz, float xi, float yi, float sin_p, float cos_p,
+                          const float* gridx, const float* gridy, int* asize, float* ax,
+                          float* ay_buf, const float** ay_out, int* bsize, float* bx_buf,
+                          const float** bx_out, float* by)
+{
+    calc_and_trim_coords_sub_fast(ry, rz, 0, ry, 0, rz, xi, yi, sin_p, cos_p, gridx,
+                                  gridy, asize, ax, ay_buf, ay_out, bsize, bx_buf,
+                                  bx_out, by);
+}
+
+void
+calc_and_trim_coords_sub(int ry, int rz, int m_lo, int m_hi, int n_lo, int n_hi, float xi,
+                         float yi, float sin_p, float cos_p, const float* gridx,
+                         const float* gridy, int* asize, float* ax, float* ay, int* bsize,
+                         float* bx, float* by)
+{
+    calc_and_trim_coords_sub_fast(ry, rz, m_lo, m_hi, n_lo, n_hi, xi, yi, sin_p, cos_p,
+                                  gridx, gridy, asize, ax, ay, NULL, bsize, bx, NULL, by);
 }
 
 void
@@ -667,12 +703,12 @@ calc_dist_blk32(int ry, int rz, int nby, int csize, const float* TOMO_RESTRICT c
         const float    dx    = coorx[n + 1] - coorx[n];
         const float    dy    = coory[n + 1] - coory[n];
         dist[n]              = sqrtf(dx * dx + dy * dy);
-        const float    _x1   = 0.5f * (coorx[n + 1] + coorx[n]) + half_ry;
-        const int      _i1   = (int) _x1;
-        const unsigned _indx = (unsigned) (_i1 - ((float) _i1 > _x1));
-        const float    _x2   = 0.5f * (coory[n + 1] + coory[n]) + half_rz;
-        const int      _i2   = (int) _x2;
-        const unsigned _indy = (unsigned) (_i2 - ((float) _i2 > _x2));
+        // Trimmed intersections satisfy coorx >= -half_ry, coory >= -half_rz, so
+        // shifted midpoints are non-negative and truncation equals floor (0 ULP).
+        const unsigned _indx =
+            (unsigned) (int) (0.5f * (coorx[n + 1] + coorx[n]) + half_ry);
+        const unsigned _indy =
+            (unsigned) (int) (0.5f * (coory[n + 1] + coory[n]) + half_rz);
         indi[n]              = (int) ((((_indx >> 5) * unby + (_indy >> 5)) << 10) |
                          ((_indx & 31u) << 5) | (_indy & 31u));
     }
@@ -695,12 +731,8 @@ calc_dist_tile(int ry, int rz, int tx, int tx_end, int ty, int ty_end, int csize
     int n0 = 0;
     while(n0 < _size)
     {
-        const float x1   = 0.5f * (coorx[n0 + 1] + coorx[n0]) + half_ry;
-        const int   i1   = (int) x1;
-        const int   indx = i1 - ((float) i1 > x1);
-        const float x2   = 0.5f * (coory[n0 + 1] + coory[n0]) + half_rz;
-        const int   i2   = (int) x2;
-        const int   indy = i2 - ((float) i2 > x2);
+        const int indx = (int) (0.5f * (coorx[n0 + 1] + coorx[n0]) + half_ry);
+        const int indy = (int) (0.5f * (coory[n0 + 1] + coory[n0]) + half_rz);
         if(indx >= tx && indx < tx_end && indy >= ty && indy < ty_end)
             break;
         ++n0;
@@ -711,13 +743,9 @@ calc_dist_tile(int ry, int rz, int tx, int tx_end, int ty, int ty_end, int csize
     int n1 = _size;
     while(n1 > n0)
     {
-        const int   m    = n1 - 1;
-        const float x1   = 0.5f * (coorx[m + 1] + coorx[m]) + half_ry;
-        const int   i1   = (int) x1;
-        const int   indx = i1 - ((float) i1 > x1);
-        const float x2   = 0.5f * (coory[m + 1] + coory[m]) + half_rz;
-        const int   i2   = (int) x2;
-        const int   indy = i2 - ((float) i2 > x2);
+        const int m    = n1 - 1;
+        const int indx = (int) (0.5f * (coorx[m + 1] + coorx[m]) + half_ry);
+        const int indy = (int) (0.5f * (coory[m + 1] + coory[m]) + half_rz);
         if(indx >= tx && indx < tx_end && indy >= ty && indy < ty_end)
             break;
         --n1;
@@ -734,12 +762,8 @@ calc_dist_tile(int ry, int rz, int tx, int tx_end, int ty, int ty_end, int csize
         const float dx    = cx[n + 1] - cx[n];
         const float dy    = cy[n + 1] - cy[n];
         dist[n]           = sqrtf(dx * dx + dy * dy);
-        const float _x1   = 0.5f * (cx[n + 1] + cx[n]) + half_ry;
-        const int   _i1   = (int) _x1;
-        const int   _indx = _i1 - ((float) _i1 > _x1);
-        const float _x2   = 0.5f * (cy[n + 1] + cy[n]) + half_rz;
-        const int   _i2   = (int) _x2;
-        const int   _indy = _i2 - ((float) _i2 > _x2);
+        const int   _indx = (int) (0.5f * (cx[n + 1] + cx[n]) + half_ry);
+        const int   _indy = (int) (0.5f * (cy[n + 1] + cy[n]) + half_rz);
         const int   lx    = _indx - tx;
         const int   ly    = _indy - ty;
         const int   oob =

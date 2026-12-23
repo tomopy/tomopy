@@ -81,14 +81,16 @@ project(const float* obj, int oy, int ox, int oz, float* data, int dy, int dt, i
 
             for(int d = 0; d < dx; ++d)
             {
-                int asize, bsize, csize;
-                calc_and_trim_coords(ox, oz, xi, sc.yi[d], sin_p, cos_p, sc.gridx,
-                                     sc.gridy, &asize, sc.ax, sc.ay, &bsize, sc.bx,
-                                     sc.by);
+                int          asize, bsize, csize;
+                const float* ay_p;
+                const float* bx_p;
+                calc_and_trim_coords_fast(ox, oz, xi, sc.yi[d], sin_p, cos_p, sc.gridx,
+                                          sc.gridy, &asize, sc.ax, sc.ay, &ay_p, &bsize,
+                                          sc.bx, &bx_p, sc.by);
                 if(asize + bsize < 2)
                     continue;
 
-                sort_intersections(quadrant, asize, sc.ax, sc.ay, bsize, sc.bx, sc.by,
+                sort_intersections(quadrant, asize, sc.ax, ay_p, bsize, bx_p, sc.by,
                                    &csize, sc.coorx, sc.coory);
                 calc_dist(ox, oz, csize, sc.coorx, sc.coory, sc.indi, sc.dist);
 
@@ -135,30 +137,55 @@ project(const float* obj, int oy, int ox, int oz, float* data, int dy, int dt, i
 
                 for(int d = 0; d < dx; ++d)
                 {
-                    int asize, bsize, csize;
-                    calc_and_trim_coords(ox, oz, xi, sc.yi[d], sin_p, cos_p, sc.gridx,
-                                         sc.gridy, &asize, sc.ax, sc.ay, &bsize, sc.bx,
-                                         sc.by);
+                    int          asize, bsize, csize;
+                    const float* ay_p;
+                    const float* bx_p;
+                    calc_and_trim_coords_fast(ox, oz, xi, sc.yi[d], sin_p, cos_p,
+                                              sc.gridx, sc.gridy, &asize, sc.ax, sc.ay,
+                                              &ay_p, &bsize, sc.bx, &bx_p, sc.by);
                     if(asize + bsize < 2)
                         continue;
 
-                    sort_intersections(quadrant, asize, sc.ax, sc.ay, bsize, sc.bx, sc.by,
+                    sort_intersections(quadrant, asize, sc.ax, ay_p, bsize, bx_p, sc.by,
                                        &csize, sc.coorx, sc.coory);
                     calc_dist_blk32(ox, oz, nby, csize, sc.coorx, sc.coory, sc.indi,
                                     sc.dist);
 
                     const int segs = csize - 1;
-                    for(int k = 0; k < batch; ++k)
+                    if(batch == 2)
                     {
-                        const float* ob      = obj_blk + (size_t) k * blk_plane;
-                        const size_t idx_dat = (size_t) (s0 + k) * sino_plane + p_off +
-                                               (size_t) d;
-                        float acc = data[idx_dat];
+                        const float* ob0  = obj_blk;
+                        const float* ob1  = obj_blk + blk_plane;
+                        const size_t idx0 =
+                            (size_t) s0 * sino_plane + p_off + (size_t) d;
+                        const size_t idx1 =
+                            (size_t) (s0 + 1) * sino_plane + p_off + (size_t) d;
+                        float acc0 = data[idx0];
+                        float acc1 = data[idx1];
                         for(int n = 0; n < segs; ++n)
                         {
-                            acc += ob[sc.indi[n]] * sc.dist[n];
+                            const int   idx = sc.indi[n];
+                            const float dn  = sc.dist[n];
+                            acc0 += ob0[idx] * dn;
+                            acc1 += ob1[idx] * dn;
                         }
-                        data[idx_dat] = acc;
+                        data[idx0] = acc0;
+                        data[idx1] = acc1;
+                    }
+                    else
+                    {
+                        for(int k = 0; k < batch; ++k)
+                        {
+                            const float* ob      = obj_blk + (size_t) k * blk_plane;
+                            const size_t idx_dat = (size_t) (s0 + k) * sino_plane +
+                                                   p_off + (size_t) d;
+                            float acc = data[idx_dat];
+                            for(int n = 0; n < segs; ++n)
+                            {
+                                acc += ob[sc.indi[n]] * sc.dist[n];
+                            }
+                            data[idx_dat] = acc;
+                        }
                     }
                 }
             }

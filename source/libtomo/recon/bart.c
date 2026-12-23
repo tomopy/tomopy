@@ -72,15 +72,17 @@ bart_subset_small(const float* data_s, float* recon_s, float* sum_dist, float* u
 
         for(int d = 0; d < dx; ++d)
         {
-            int asize, bsize, csize;
-            calc_and_trim_coords(ngridx, ngridy, xi, sc->yi[d], sin_p, cos_p, sc->gridx,
-                                 sc->gridy, &asize, sc->ax, sc->ay, &bsize, sc->bx,
-                                 sc->by);
+            int          asize, bsize, csize;
+            const float* ay_p;
+            const float* bx_p;
+            calc_and_trim_coords_fast(ngridx, ngridy, xi, sc->yi[d], sin_p, cos_p,
+                                      sc->gridx, sc->gridy, &asize, sc->ax, sc->ay, &ay_p,
+                                      &bsize, sc->bx, &bx_p, sc->by);
             if(asize + bsize < 2)
                 continue;
 
-            sort_intersections(quadrant, asize, sc->ax, sc->ay, bsize, sc->bx, sc->by,
-                               &csize, sc->coorx, sc->coory);
+            sort_intersections(quadrant, asize, sc->ax, ay_p, bsize, bx_p, sc->by, &csize,
+                               sc->coorx, sc->coory);
             calc_dist(ngridx, ngridy, csize, sc->coorx, sc->coory, sc->indi, sc->dist);
 
             const int segs      = csize - 1;
@@ -154,17 +156,19 @@ bart_subset_tiled(const float* data_s, float* recon_blk, float* tile_sum,
         {
             const size_t qr = q_off + (size_t) d;
             int          asize, bsize, csize;
-            calc_and_trim_coords(ngridx, ngridy, xi, sc->yi[d], sin_p, cos_p, sc->gridx,
-                                 sc->gridy, &asize, sc->ax, sc->ay, &bsize, sc->bx,
-                                 sc->by);
+            const float* ay_p;
+            const float* bx_p;
+            calc_and_trim_coords_fast(ngridx, ngridy, xi, sc->yi[d], sin_p, cos_p,
+                                      sc->gridx, sc->gridy, &asize, sc->ax, sc->ay, &ay_p,
+                                      &bsize, sc->bx, &bx_p, sc->by);
             if(asize + bsize < 2)
             {
                 upd_valid[qr] = 0;
                 continue;
             }
 
-            sort_intersections(quadrant, asize, sc->ax, sc->ay, bsize, sc->bx, sc->by,
-                               &csize, sc->coorx, sc->coory);
+            sort_intersections(quadrant, asize, sc->ax, ay_p, bsize, bx_p, sc->by, &csize,
+                               sc->coorx, sc->coory);
             calc_dist_blk32(ngridx, ngridy, nby, csize, sc->coorx, sc->coory, sc->indi,
                             sc->dist);
 
@@ -222,16 +226,18 @@ bart_subset_tiled(const float* data_s, float* recon_blk, float* tile_sum,
 
                 for(int d = d_lo; d < d_hi; ++d)
                 {
-                    int asize, bsize, csize;
-                    calc_and_trim_coords_sub(ngridx, ngridy, m_lo, m_hi, n_lo, n_hi, xi,
-                                             sc->yi[d], sin_p, cos_p, sc->gridx,
-                                             sc->gridy, &asize, sc->ax, sc->ay, &bsize,
-                                             sc->bx, sc->by);
+                    int          asize, bsize, csize;
+                    const float* ay_p;
+                    const float* bx_p;
+                    calc_and_trim_coords_sub_fast(ngridx, ngridy, m_lo, m_hi, n_lo, n_hi,
+                                                  xi, sc->yi[d], sin_p, cos_p, sc->gridx,
+                                                  sc->gridy, &asize, sc->ax, sc->ay,
+                                                  &ay_p, &bsize, sc->bx, &bx_p, sc->by);
                     if(asize + bsize < 2)
                         continue;
 
-                    sort_intersections(quadrant, asize, sc->ax, sc->ay, bsize, sc->bx,
-                                       sc->by, &csize, sc->coorx, sc->coory);
+                    sort_intersections(quadrant, asize, sc->ax, ay_p, bsize, bx_p, sc->by,
+                                       &csize, sc->coorx, sc->coory);
                     const int segs =
                         calc_dist_tile(ngridx, ngridy, tx, tx_end, ty, ty_end, csize,
                                        sc->coorx, sc->coory, sc->indi, sc->dist);
@@ -283,6 +289,163 @@ bart_subset_tiled(const float* data_s, float* recon_blk, float* tile_sum,
     }
 }
 
+// Single-pass 32x32 page-blocked batched ordered-subset update for L3-resident grids
+// (256^2 < plane <= 1024^2): traces each ray ONCE across all `batch` equal-center slices
+// and reuses `sum_dist_blk` when num_block == 1 (strict 0 ULP).
+static void
+bart_subset_blk32_batch(const float* data_base, size_t sino_plane, float* recon_blk,
+                        float* sum_dist_blk, float* update_blk, size_t blk_plane,
+                        int batch, recon_scratch* sc, int ngridx, int ngridy, int nby,
+                        int dx, int num_block, const int* ind_block, int subset_start,
+                        int subset_end, int reuse_sum_dist)
+{
+    const float xi = (float) (-ngridx - ngridy);
+
+    if(!reuse_sum_dist)
+    {
+        memset(sum_dist_blk, 0, blk_plane * sizeof(float));
+    }
+    memset(update_blk, 0, (size_t) batch * blk_plane * sizeof(float));
+
+    for(int q = subset_start; q < subset_end; ++q)
+    {
+        const int    p        = (num_block == 1) ? q : ind_block[q];
+        const int    quadrant = sc->quadrant[p];
+        const float  sin_p    = sc->sin_p[p];
+        const float  cos_p    = sc->cos_p[p];
+        const size_t p_off    = (size_t) p * (size_t) dx;
+
+        for(int d = 0; d < dx; ++d)
+        {
+            int          asize, bsize, csize;
+            const float* ay_p;
+            const float* bx_p;
+            calc_and_trim_coords_fast(ngridx, ngridy, xi, sc->yi[d], sin_p, cos_p,
+                                      sc->gridx, sc->gridy, &asize, sc->ax, sc->ay, &ay_p,
+                                      &bsize, sc->bx, &bx_p, sc->by);
+            if(asize + bsize < 2)
+                continue;
+
+            sort_intersections(quadrant, asize, sc->ax, ay_p, bsize, bx_p, sc->by, &csize,
+                               sc->coorx, sc->coory);
+            calc_dist_blk32(ngridx, ngridy, nby, csize, sc->coorx, sc->coory, sc->indi,
+                            sc->dist);
+
+            const int segs      = csize - 1;
+            float     sum_dist2 = 0.0f;
+            if(batch == 2)
+            {
+                const float* rb0  = recon_blk;
+                const float* rb1  = recon_blk + blk_plane;
+                float*       ub0  = update_blk;
+                float*       ub1  = update_blk + blk_plane;
+                float        sim0 = 0.0f;
+                float        sim1 = 0.0f;
+                if(!reuse_sum_dist)
+                {
+                    for(int n = 0; n < segs; ++n)
+                    {
+                        const int   idx = sc->indi[n];
+                        const float dn  = sc->dist[n];
+                        sim0 += rb0[idx] * dn;
+                        sim1 += rb1[idx] * dn;
+                        sum_dist2 += dn * dn;
+                        sum_dist_blk[idx] += dn;
+                    }
+                }
+                else
+                {
+                    for(int n = 0; n < segs; ++n)
+                    {
+                        const int   idx = sc->indi[n];
+                        const float dn  = sc->dist[n];
+                        sim0 += rb0[idx] * dn;
+                        sim1 += rb1[idx] * dn;
+                        sum_dist2 += dn * dn;
+                    }
+                }
+                if(sum_dist2 != 0.0f)
+                {
+                    const size_t r    = p_off + (size_t) d;
+                    const float  upd0 = (data_base[r] - sim0) / sum_dist2;
+                    const float  upd1 = (data_base[sino_plane + r] - sim1) / sum_dist2;
+                    for(int n = 0; n < segs; ++n)
+                    {
+                        const int   idx = sc->indi[n];
+                        const float dn  = sc->dist[n];
+                        ub0[idx] += upd0 * dn;
+                        ub1[idx] += upd1 * dn;
+                    }
+                }
+            }
+            else
+            {
+                float sim0 = 0.0f;
+                if(!reuse_sum_dist)
+                {
+                    for(int n = 0; n < segs; ++n)
+                    {
+                        const int   idx = sc->indi[n];
+                        const float dn  = sc->dist[n];
+                        sim0 += recon_blk[idx] * dn;
+                        sum_dist2 += dn * dn;
+                        sum_dist_blk[idx] += dn;
+                    }
+                }
+                else
+                {
+                    for(int n = 0; n < segs; ++n)
+                    {
+                        const float dn = sc->dist[n];
+                        sim0 += recon_blk[sc->indi[n]] * dn;
+                        sum_dist2 += dn * dn;
+                    }
+                }
+
+                if(sum_dist2 != 0.0f)
+                {
+                    const size_t r    = p_off + (size_t) d;
+                    const float  upd0 = (data_base[r] - sim0) / sum_dist2;
+                    for(int n = 0; n < segs; ++n)
+                    {
+                        update_blk[sc->indi[n]] += upd0 * sc->dist[n];
+                    }
+                    for(int k = 1; k < batch; ++k)
+                    {
+                        const float* rb  = recon_blk + (size_t) k * blk_plane;
+                        float*       ub  = update_blk + (size_t) k * blk_plane;
+                        float        sim = 0.0f;
+                        for(int n = 0; n < segs; ++n)
+                        {
+                            sim += rb[sc->indi[n]] * sc->dist[n];
+                        }
+                        const float upd =
+                            (data_base[(size_t) k * sino_plane + r] - sim) / sum_dist2;
+                        for(int n = 0; n < segs; ++n)
+                        {
+                            ub[sc->indi[n]] += upd * sc->dist[n];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for(int k = 0; k < batch; ++k)
+    {
+        float*       rb = recon_blk + (size_t) k * blk_plane;
+        const float* ub = update_blk + (size_t) k * blk_plane;
+        for(size_t m = 0; m < blk_plane; ++m)
+        {
+            const float sd = sum_dist_blk[m];
+            if(sd != 0.0f)
+            {
+                rb[m] += ub[m] / sd;
+            }
+        }
+    }
+}
+
 void
 bart(const float* data, int dy, int dt, int dx, const float* center, const float* theta,
      float* recon, int ngridx, int ngridy, int num_iter, int num_block,
@@ -294,7 +457,9 @@ bart(const float* data, int dy, int dt, int dx, const float* center, const float
     const size_t  plane_len  = (size_t) ngridx * (size_t) ngridy;
     const size_t  sino_plane = (size_t) dt * (size_t) dx;
     const size_t  tile_cap   = (size_t) RECON_TILE_DIM * (size_t) RECON_TILE_DIM;
-    const int     use_tiling = (plane_len > tile_cap);
+    const size_t  blk32_cap  = (size_t) 1024u * (size_t) 1024u;
+    const int     use_blk32  = (plane_len > tile_cap && plane_len <= blk32_cap);
+    const int     use_tiling = (plane_len > blk32_cap);
     const int     blocksize  = dt / num_block;
     const int     remainder  = dt % num_block;
     recon_scratch sc;
@@ -305,7 +470,7 @@ bart(const float* data, int dy, int dt, int dx, const float* center, const float
     // use_double_fmod=0: upstream bart uses float fmodf(theta[p], 2*pi); required for 0 ULP parity.
     recon_precompute_angles(theta, dt, 0, sc.quadrant, sc.sin_p, sc.cos_p);
 
-    if(!use_tiling)
+    if(!use_tiling && !use_blk32)
     {
         float* sum_dist = (float*) malloc(plane_len * sizeof(float));
         float* update   = (float*) malloc(plane_len * sizeof(float));
@@ -336,7 +501,7 @@ bart(const float* data, int dy, int dt, int dx, const float* center, const float
                 {
                     const int subset_start = subset_end;
                     subset_end = subset_start + blocksize + ((os < remainder) ? 1 : 0);
-                    assert(subset_end < dt);
+                    assert(subset_end <= dt);
 
                     const int reuse_sum_dist = (num_block == 1 && has_sum_dist);
                     bart_subset_small(data_s, recon_s, sum_dist, update, &sc, ngridx,
@@ -350,6 +515,80 @@ bart(const float* data, int dy, int dt, int dx, const float* center, const float
 
         free(sum_dist);
         free(update);
+    }
+    else if(use_blk32)
+    {
+        const int    nbx       = (ngridx + 31) >> 5;
+        const int    nby       = (ngridy + 31) >> 5;
+        const size_t blk_plane = (size_t) nbx * (size_t) nby * 1024u;
+        int          batch_cap =
+            (int) (((size_t) 16u * 1024u * 1024u) / (2u * blk_plane * sizeof(float)));
+        if(batch_cap < 1)
+            batch_cap = 1;
+        if(batch_cap > 4)
+            batch_cap = 4;
+        if(batch_cap > dy)
+            batch_cap = dy;
+
+        float* recon_blk    = (float*) malloc((size_t) batch_cap * blk_plane * sizeof(float));
+        float* update_blk   = (float*) malloc((size_t) batch_cap * blk_plane * sizeof(float));
+        float* sum_dist_blk = (float*) malloc(blk_plane * sizeof(float));
+        assert(recon_blk != NULL && update_blk != NULL && sum_dist_blk != NULL);
+
+        int s = 0;
+        while(s < dy)
+        {
+            const float cur_center = center[s];
+            recon_precompute_yi(dx, cur_center, 0, sc.yi);
+            int s_end = s + 1;
+            while(s_end < dy && center[s_end] == cur_center)
+                ++s_end;
+
+            int has_sum_dist = 0;
+            for(int sb0 = s; sb0 < s_end; sb0 += batch_cap)
+            {
+                const int batch =
+                    (s_end - sb0 < batch_cap) ? (s_end - sb0) : batch_cap;
+                for(int k = 0; k < batch; ++k)
+                {
+                    recon_pack_blk32(recon + (size_t) (sb0 + k) * plane_len,
+                                     recon_blk + (size_t) k * blk_plane, ngridx, ngridy);
+                }
+
+                for(int i = 0; i < num_iter; ++i)
+                {
+                    int subset_end = 0;
+                    for(int os = 0; os < num_block; ++os)
+                    {
+                        const int subset_start = subset_end;
+                        subset_end =
+                            subset_start + blocksize + ((os < remainder) ? 1 : 0);
+                        assert(subset_end <= dt);
+
+                        const int reuse_sum_dist = (num_block == 1 && has_sum_dist);
+                        bart_subset_blk32_batch(
+                            data + (size_t) sb0 * sino_plane, sino_plane, recon_blk,
+                            sum_dist_blk, update_blk, blk_plane, batch, &sc, ngridx,
+                            ngridy, nby, dx, num_block, ind_block, subset_start,
+                            subset_end, reuse_sum_dist);
+                    }
+                    if(num_block == 1)
+                        has_sum_dist = 1;
+                }
+
+                for(int k = 0; k < batch; ++k)
+                {
+                    recon_unpack_blk32(recon_blk + (size_t) k * blk_plane,
+                                       recon + (size_t) (sb0 + k) * plane_len, ngridx,
+                                       ngridy);
+                }
+            }
+            s = s_end;
+        }
+
+        free(sum_dist_blk);
+        free(update_blk);
+        free(recon_blk);
     }
     else
     {
@@ -392,7 +631,7 @@ bart(const float* data, int dy, int dt, int dx, const float* center, const float
                 {
                     const int subset_start = subset_end;
                     subset_end = subset_start + blocksize + ((os < remainder) ? 1 : 0);
-                    assert(subset_end < dt);
+                    assert(subset_end <= dt);
 
                     bart_subset_tiled(data_s, recon_blk, tile_sum, tile_upd, upd_val,
                                       upd_valid, &sc, ngridx, ngridy, nby, dx, num_block,

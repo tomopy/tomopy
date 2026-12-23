@@ -83,14 +83,16 @@ art(const float* data, int dy, int dt, int dx, const float* center, const float*
 
                 for(int d = 0; d < dx; ++d)
                 {
-                    int asize, bsize, csize;
-                    calc_and_trim_coords(ngridx, ngridy, xi, sc.yi[d], sin_p, cos_p,
-                                         sc.gridx, sc.gridy, &asize, sc.ax, sc.ay, &bsize,
-                                         sc.bx, sc.by);
+                    int          asize, bsize, csize;
+                    const float* ay_p;
+                    const float* bx_p;
+                    calc_and_trim_coords_fast(ngridx, ngridy, xi, sc.yi[d], sin_p, cos_p,
+                                              sc.gridx, sc.gridy, &asize, sc.ax, sc.ay,
+                                              &ay_p, &bsize, sc.bx, &bx_p, sc.by);
                     if(asize + bsize < 2)
                         continue;
 
-                    sort_intersections(quadrant, asize, sc.ax, sc.ay, bsize, sc.bx, sc.by,
+                    sort_intersections(quadrant, asize, sc.ax, ay_p, bsize, bx_p, sc.by,
                                        &csize, sc.coorx, sc.coory);
                     calc_dist(ngridx, ngridy, csize, sc.coorx, sc.coory, sc.indi,
                               sc.dist);
@@ -172,14 +174,17 @@ art(const float* data, int dy, int dt, int dx, const float* center, const float*
 
                     for(int d = 0; d < dx; ++d)
                     {
-                        int asize, bsize, csize;
-                        calc_and_trim_coords(ngridx, ngridy, xi, sc.yi[d], sin_p, cos_p,
-                                             sc.gridx, sc.gridy, &asize, sc.ax, sc.ay,
-                                             &bsize, sc.bx, sc.by);
+                        int          asize, bsize, csize;
+                        const float* ay_p;
+                        const float* bx_p;
+                        calc_and_trim_coords_fast(ngridx, ngridy, xi, sc.yi[d], sin_p,
+                                                  cos_p, sc.gridx, sc.gridy, &asize,
+                                                  sc.ax, sc.ay, &ay_p, &bsize, sc.bx,
+                                                  &bx_p, sc.by);
                         if(asize + bsize < 2)
                             continue;
 
-                        sort_intersections(quadrant, asize, sc.ax, sc.ay, bsize, sc.bx,
+                        sort_intersections(quadrant, asize, sc.ax, ay_p, bsize, bx_p,
                                            sc.by, &csize, sc.coorx, sc.coory);
                         calc_dist_blk32(ngridx, ngridy, nby, csize, sc.coorx, sc.coory,
                                         sc.indi, sc.dist);
@@ -187,37 +192,72 @@ art(const float* data, int dy, int dt, int dx, const float* center, const float*
                         const int    segs      = csize - 1;
                         const size_t r         = p_off + (size_t) d;
                         float        sum_dist2 = 0.0f;
-                        float        sim0      = 0.0f;
-                        for(int n = 0; n < segs; ++n)
+                        if(batch == 2)
                         {
-                            const float dn = sc.dist[n];
-                            sum_dist2 += dn * dn;
-                            sim0 += recon_blk[sc.indi[n]] * dn;
-                        }
-
-                        if(sum_dist2 != 0.0f)
-                        {
-                            const float upd0 =
-                                (data[(size_t) s0 * sino_plane + r] - sim0) / sum_dist2;
+                            float* rb0  = recon_blk;
+                            float* rb1  = recon_blk + blk_plane;
+                            float  sim0 = 0.0f;
+                            float  sim1 = 0.0f;
                             for(int n = 0; n < segs; ++n)
                             {
-                                recon_blk[sc.indi[n]] += upd0 * sc.dist[n];
+                                const int   idx = sc.indi[n];
+                                const float dn  = sc.dist[n];
+                                sum_dist2 += dn * dn;
+                                sim0 += rb0[idx] * dn;
+                                sim1 += rb1[idx] * dn;
                             }
-
-                            for(int k = 1; k < batch; ++k)
+                            if(sum_dist2 != 0.0f)
                             {
-                                float* rb  = recon_blk + (size_t) k * blk_plane;
-                                float  sim = 0.0f;
-                                for(int n = 0; n < segs; ++n)
-                                {
-                                    sim += rb[sc.indi[n]] * sc.dist[n];
-                                }
-                                const float upd =
-                                    (data[(size_t) (s0 + k) * sino_plane + r] - sim) /
+                                const float upd0 =
+                                    (data[(size_t) s0 * sino_plane + r] - sim0) /
+                                    sum_dist2;
+                                const float upd1 =
+                                    (data[(size_t) (s0 + 1) * sino_plane + r] - sim1) /
                                     sum_dist2;
                                 for(int n = 0; n < segs; ++n)
                                 {
-                                    rb[sc.indi[n]] += upd * sc.dist[n];
+                                    const int   idx = sc.indi[n];
+                                    const float dn  = sc.dist[n];
+                                    rb0[idx] += upd0 * dn;
+                                    rb1[idx] += upd1 * dn;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            float sim0 = 0.0f;
+                            for(int n = 0; n < segs; ++n)
+                            {
+                                const float dn = sc.dist[n];
+                                sum_dist2 += dn * dn;
+                                sim0 += recon_blk[sc.indi[n]] * dn;
+                            }
+
+                            if(sum_dist2 != 0.0f)
+                            {
+                                const float upd0 =
+                                    (data[(size_t) s0 * sino_plane + r] - sim0) /
+                                    sum_dist2;
+                                for(int n = 0; n < segs; ++n)
+                                {
+                                    recon_blk[sc.indi[n]] += upd0 * sc.dist[n];
+                                }
+
+                                for(int k = 1; k < batch; ++k)
+                                {
+                                    float* rb  = recon_blk + (size_t) k * blk_plane;
+                                    float  sim = 0.0f;
+                                    for(int n = 0; n < segs; ++n)
+                                    {
+                                        sim += rb[sc.indi[n]] * sc.dist[n];
+                                    }
+                                    const float upd =
+                                        (data[(size_t) (s0 + k) * sino_plane + r] - sim) /
+                                        sum_dist2;
+                                    for(int n = 0; n < segs; ++n)
+                                    {
+                                        rb[sc.indi[n]] += upd * sc.dist[n];
+                                    }
                                 }
                             }
                         }

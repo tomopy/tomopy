@@ -89,6 +89,19 @@ calc_and_trim_coords(int ngridx, int ngridy, float xi, float yi, float sin_p, fl
                      const float* gridx, const float* gridy, int* asize, float* ax,
                      float* ay, int* bsize, float* bx, float* by);
 
+void
+calc_and_trim_coords_sub_fast(int ngridx, int ngridy, int m_lo, int m_hi, int n_lo,
+                              int n_hi, float xi, float yi, float sin_p, float cos_p,
+                              const float* gridx, const float* gridy, int* asize,
+                              float* ax, float* ay_buf, const float** ay_out, int* bsize,
+                              float* bx_buf, const float** bx_out, float* by);
+
+void
+calc_and_trim_coords_fast(int ngridx, int ngridy, float xi, float yi, float sin_p,
+                          float cos_p, const float* gridx, const float* gridy, int* asize,
+                          float* ax, float* ay_buf, const float** ay_out, int* bsize,
+                          float* bx_buf, const float** bx_out, float* by);
+
 void DLL
      sort_intersections(int ind_condition, int asize, const float* ax, const float* ay,
                         int bsize, const float* bx, const float* by, int* csize,
