@@ -45,6 +45,7 @@
 
 #include <assert.h>
 #include <math.h>
+#include <stddef.h>
 #include <stdlib.h>
 
 #define _USE_MATH_DEFINES
@@ -57,6 +58,9 @@
 #else
 #    define DLL
 #endif
+
+// 2D cache tile dimension (256x256 floats = 256 KiB, 64 4KB TLB pages, L2-resident).
+#define RECON_TILE_DIM 256
 
 void DLL
      preprocessing(int ngridx, int ngridy, int dz, float center, float* mov, float* gridx,
@@ -74,14 +78,46 @@ void DLL
                  const float* gridx, const float* gridy, int* asize, float* ax, float* ay,
                  int* bsize, float* bx, float* by);
 
+void
+calc_and_trim_coords_sub(int ngridx, int ngridy, int m_lo, int m_hi, int n_lo, int n_hi,
+                         float xi, float yi, float sin_p, float cos_p, const float* gridx,
+                         const float* gridy, int* asize, float* ax, float* ay, int* bsize,
+                         float* bx, float* by);
+
+void
+calc_and_trim_coords(int ngridx, int ngridy, float xi, float yi, float sin_p, float cos_p,
+                     const float* gridx, const float* gridy, int* asize, float* ax,
+                     float* ay, int* bsize, float* bx, float* by);
+
+void
+calc_and_trim_coords_sub_fast(int ngridx, int ngridy, int m_lo, int m_hi, int n_lo,
+                              int n_hi, float xi, float yi, float sin_p, float cos_p,
+                              const float* gridx, const float* gridy, int* asize,
+                              float* ax, float* ay_buf, const float** ay_out, int* bsize,
+                              float* bx_buf, const float** bx_out, float* by);
+
+void
+calc_and_trim_coords_fast(int ngridx, int ngridy, float xi, float yi, float sin_p,
+                          float cos_p, const float* gridx, const float* gridy, int* asize,
+                          float* ax, float* ay_buf, const float** ay_out, int* bsize,
+                          float* bx_buf, const float** bx_out, float* by);
+
 void DLL
      sort_intersections(int ind_condition, int asize, const float* ax, const float* ay,
-                        int bsize, const float* bx, const float* by, int* csize, float* coorx,
-                        float* coory);
+                        int bsize, const float* bx, const float* by, int* csize,
+                        float* coorx, float* coory);
 
 void DLL
      calc_dist(int ngridx, int ngridy, int csize, const float* coorx, const float* coory,
                int* indi, float* dist);
+
+void
+calc_dist_blk32(int ngridx, int ngridy, int nby, int csize, const float* coorx,
+                const float* coory, int* indi, float* dist);
+
+int
+calc_dist_tile(int ngridx, int ngridy, int tx, int tx_end, int ty, int ty_end, int csize,
+               const float* coorx, const float* coory, int* indi, float* dist);
 
 void DLL
      calc_dist2(int ngridx, int ngridy, int csize, const float* coorx, const float* coory,
@@ -99,6 +135,58 @@ void DLL
 void DLL
      calc_simdata3(int s, int p, int d, int ngridx, int ngridy, int dt, int dx, int csize,
                    const int* indx, const int* indy, const float* dist, float vx, float vy,
-                   const float* modelx, const float* modely, const float* modelz, int axis,
-                   float* simdata);
+                   const float* modelx, const float* modely, const float* modelz,
+                   int axis, float* simdata);
 
+typedef struct
+{
+    void*  storage;
+    float* gridx;
+    float* gridy;
+    float* ax;
+    float* ay;
+    float* bx;
+    float* by;
+    float* coorx;
+    float* coory;
+    // After sorting, dist reuses ax/bx and indi reuses ay/by.
+    float* dist;
+    int*   indi;
+    float* sin_p;
+    float* cos_p;
+    int*   quadrant;
+    float* yi;
+} recon_scratch;
+
+int
+recon_scratch_init(recon_scratch* sc, int ry, int rz, int dt, int dx);
+
+void
+recon_scratch_free(recon_scratch* sc);
+
+// Precompute angle tables. `use_double_fmod` is load-bearing for 0 ULP parity:
+// project/project2/project3 use `(float)fmod(theta[p], 2*M_PI)` (1), while all
+// reconstruction routines use `fmodf(theta[p], 2.0f*(float)M_PI)` (0).
+void
+recon_precompute_angles(const float* theta, int dt, int use_double_fmod, int* quadrant,
+                        float* sin_p, float* cos_p);
+
+// Precompute detector coordinates. `use_double_yi` is load-bearing for 0 ULP parity:
+// project/project2/project3 use `(float)((1 - dx) / 2.0 + d + mov)` (1), while all
+// reconstruction routines use `0.5f * (1 - dx) + d + mov` (0).
+void
+recon_precompute_yi(int dx, float center, int use_double_yi, float* yi);
+
+// 32x32 4KB-page-blocked layout pack/unpack helpers (16x fewer TLB pages per ray).
+void
+recon_pack_blk32(const float* src, float* dst, int ox, int oz);
+
+void
+recon_unpack_blk32(const float* src, float* dst, int ox, int oz);
+
+// Compute exact tile sub-axis bounds and O(1) detector range [d_lo, d_hi) for a 2D tile.
+void
+recon_tile_det_range(int ry, int rz, int tx, int tx_end, int ty, int ty_end, float sin_p,
+                     float cos_p, const float* gridx, const float* gridy, float yi0,
+                     int dx, int* out_m_lo, int* out_m_hi, int* out_n_lo, int* out_n_hi,
+                     int* out_d_lo, int* out_d_hi);

@@ -41,6 +41,8 @@
 // ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 // POSSIBILITY OF SUCH DAMAGE.
 
+#include <string.h>
+
 #include "libtomo/recon.h"
 #include "utils.h"
 
@@ -49,49 +51,52 @@ ospml_hybrid(const float* data, int dy, int dt, int dx, const float* center,
              const float* theta, float* recon, int ngridx, int ngridy, int num_iter,
              const float* reg_pars, int num_block, const int* ind_block)
 {
-    if(dy == 0 || dt == 0 || dx == 0)
+    if(dy == 0 || dt == 0 || dx == 0 || num_iter <= 0)
         return;
 
-    float* gridx  = (float*) malloc((ngridx + 1) * sizeof(float));
-    float* gridy  = (float*) malloc((ngridy + 1) * sizeof(float));
-    float* coordx = (float*) malloc((ngridy + 1) * sizeof(float));
-    float* coordy = (float*) malloc((ngridx + 1) * sizeof(float));
-    float* ax     = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    float* ay     = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    float* bx     = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    float* by     = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    float* coorx  = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    float* coory  = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    float* dist   = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    int*   indi   = (int*) malloc((ngridx + ngridy) * sizeof(int));
+    const size_t  grid_n   = (size_t) ngridx * ngridy;
+    const size_t  sino_n   = (size_t) dy * dt * dx;
+    recon_scratch sc;
+    int           ok       = recon_scratch_init(&sc, ngridx, ngridy, dt, dx);
+    float*        simdata  = (float*) malloc(sino_n * sizeof(float));
+    float*        sum_dist = (float*) malloc(grid_n * sizeof(float));
+    float*        E        = (float*) malloc(grid_n * sizeof(float));
+    float*        F        = (float*) malloc(grid_n * sizeof(float));
+    float*        G        = (float*) malloc(grid_n * sizeof(float));
 
-    assert(coordx != NULL && coordy != NULL && ax != NULL && ay != NULL && by != NULL &&
-           bx != NULL && coorx != NULL && coory != NULL && dist != NULL && indi != NULL);
+    assert(ok && simdata != NULL && sum_dist != NULL && E != NULL && F != NULL &&
+           G != NULL);
+    (void) ok;
 
-    int    s, q, p, d, i, m, n, os;
-    int    quadrant;
-    float  theta_p, sin_p, cos_p;
-    float  mov, xi, yi;
-    int    asize, bsize, csize;
-    float* simdata;
-    float  upd;
-    int    ind_data, ind_recon;
-    float* sum_dist;
-    float  sum_dist2;
-    float *E, *F, *G;
-    int    ind0, ind1, indg[8];
-    float  totalwg, wg[8], mg[8], rg[8], gammag[8];
-    const int blocksize = dt / num_block;
-    const int remainder = dt % num_block;
+    // use_double_fmod=0: upstream ospml_hybrid uses float fmodf(theta[p], 2*pi); required for 0 ULP parity.
+    recon_precompute_angles(theta, dt, 0, sc.quadrant, sc.sin_p, sc.cos_p);
+
+    const float xi          = (float) (-ngridx - ngridy);
+    int         has_yi      = 0;
+    float       last_center = 0.0f;
+    int         s, q, d, i, m, n, os;
+    int         asize, bsize, csize;
+    float       upd;
+    int         ind_data, ind_recon;
+    float       sum_dist2;
+    int         ind0, ind1, indg[8];
+    float       totalwg, wg[8], mg[8], rg[8], gammag[8];
+    const int   blocksize = dt / num_block;
+    const int   remainder = dt % num_block;
     for(i = 0; i < num_iter; i++)
     {
-        simdata = (float*) calloc((dt * dy * dx), sizeof(float));
+        memset(simdata, 0, sino_n * sizeof(float));
 
         // For each slice
         for(s = 0; s < dy; s++)
         {
-            preprocessing(ngridx, ngridy, dx, center[s], &mov, gridx,
-                          gridy);  // Outputs: mov, gridx, gridy
+            if(!has_yi || center[s] != last_center)
+            {
+                // use_double_yi=0: upstream ospml_hybrid computes yi in float; required for 0 ULP parity.
+                recon_precompute_yi(dx, center[s], 0, sc.yi);
+                last_center = center[s];
+                has_yi      = 1;
+            }
 
             // For each ordered-subset num_subset
             int subset_end = 0;
@@ -101,60 +106,53 @@ ospml_hybrid(const float* data, int dy, int dt, int dx, const float* center,
                 subset_end = subset_start + blocksize + ((os < remainder) ? 1 : 0);
                 assert(subset_end < dt);
 
-                sum_dist = (float*) calloc((ngridx * ngridy), sizeof(float));
-                E        = (float*) calloc((ngridx * ngridy), sizeof(float));
-                F        = (float*) calloc((ngridx * ngridy), sizeof(float));
-                G        = (float*) calloc((ngridx * ngridy), sizeof(float));
+                memset(sum_dist, 0, grid_n * sizeof(float));
+                memset(E, 0, grid_n * sizeof(float));
+                memset(F, 0, grid_n * sizeof(float));
+                memset(G, 0, grid_n * sizeof(float));
 
                 // For each projection angle
-                for(int q = subset_start; q < subset_end; q++)
+                for(int qq = subset_start; qq < subset_end; qq++)
                 {
-                    const int p = (num_block == 1) ? q : ind_block[q];
-
-                    // Calculate the sin and cos values
-                    // of the projection angle and find
-                    // at which quadrant on the cartesian grid.
-                    theta_p  = fmodf(theta[p], 2.0f * (float) M_PI);
-                    quadrant = calc_quadrant(theta_p);
-                    sin_p    = sinf(theta_p);
-                    cos_p    = cosf(theta_p);
+                    const int   p        = (num_block == 1) ? qq : ind_block[qq];
+                    const int   quadrant = sc.quadrant[p];
+                    const float sin_p    = sc.sin_p[p];
+                    const float cos_p    = sc.cos_p[p];
 
                     // For each detector pixel
                     for(d = 0; d < dx; d++)
                     {
-                        // Calculate coordinates
-                        xi = -ngridx - ngridy;
-                        yi = 0.5f * (1 - dx) + d + mov;
-                        calc_coords(ngridx, ngridy, xi, yi, sin_p, cos_p, gridx, gridy,
-                                    coordx, coordy);
-
-                        // Merge the (coordx, gridy) and (gridx, coordy)
-                        trim_coords(ngridx, ngridy, coordx, coordy, gridx, gridy, &asize,
-                                    ax, ay, &bsize, bx, by);
+                        const float yi = sc.yi[d];
+                        calc_and_trim_coords(ngridx, ngridy, xi, yi, sin_p, cos_p,
+                                             sc.gridx, sc.gridy, &asize, sc.ax, sc.ay,
+                                             &bsize, sc.bx, sc.by);
+                        if(asize + bsize < 2)
+                            continue;
 
                         // Sort the array of intersection points (ax, ay) and
                         // (bx, by). The new sorted intersection points are
                         // stored in (coorx, coory). Total number of points
                         // are csize.
-                        sort_intersections(quadrant, asize, ax, ay, bsize, bx, by, &csize,
-                                           coorx, coory);
+                        sort_intersections(quadrant, asize, sc.ax, sc.ay, bsize, sc.bx,
+                                           sc.by, &csize, sc.coorx, sc.coory);
 
                         // Calculate the distances (dist) between the
                         // intersection points (coorx, coory). Find the
                         // indices of the pixels on the reconstruction grid.
-                        calc_dist(ngridx, ngridy, csize, coorx, coory, indi, dist);
+                        calc_dist(ngridx, ngridy, csize, sc.coorx, sc.coory, sc.indi,
+                                  sc.dist);
 
                         // Calculate simdata
-                        calc_simdata(s, p, d, ngridx, ngridy, dt, dx, csize, indi, dist,
-                                     recon,
+                        calc_simdata(s, p, d, ngridx, ngridy, dt, dx, csize, sc.indi,
+                                     sc.dist, recon,
                                      simdata);  // Output: simdata
 
                         // Calculate dist*dist
                         sum_dist2 = 0.0f;
                         for(n = 0; n < csize - 1; n++)
                         {
-                            sum_dist2 += dist[n] * dist[n];
-                            sum_dist[indi[n]] += dist[n];
+                            sum_dist2 += sc.dist[n] * sc.dist[n];
+                            sum_dist[sc.indi[n]] += sc.dist[n];
                         }
 
                         // Update
@@ -165,7 +163,8 @@ ospml_hybrid(const float* data, int dy, int dt, int dx, const float* center,
                             upd       = data[ind_data] / simdata[ind_data];
                             for(n = 0; n < csize - 1; n++)
                             {
-                                E[indi[n]] -= recon[indi[n] + ind_recon] * upd * dist[n];
+                                E[sc.indi[n]] -=
+                                    recon[sc.indi[n] + ind_recon] * upd * sc.dist[n];
                             }
                         }
                     }
@@ -401,26 +400,14 @@ ospml_hybrid(const float* data, int dy, int dt, int dx, const float* center,
                     }
                 }
 
-                free(sum_dist);
-                free(E);
-                free(F);
-                free(G);
             }
         }
-
-        free(simdata);
     }
 
-    free(gridx);
-    free(gridy);
-    free(coordx);
-    free(coordy);
-    free(ax);
-    free(ay);
-    free(bx);
-    free(by);
-    free(coorx);
-    free(coory);
-    free(dist);
-    free(indi);
+    free(simdata);
+    free(sum_dist);
+    free(E);
+    free(F);
+    free(G);
+    recon_scratch_free(&sc);
 }

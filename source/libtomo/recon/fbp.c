@@ -41,102 +41,316 @@
 // ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 // POSSIBILITY OF SUCH DAMAGE.
 
+#include <string.h>
+
 #include "libtomo/recon.h"
 #include "utils.h"
+
+// Max equal-center slices batched together inside one L2-resident tile pass.
+// For 256x256 tiles, 2 slices = 512 KiB (comfortably fits 1 MiB L2 cache).
+#define FBP_TILED_SLICE_BATCH 2
 
 void
 fbp(const float* data, int dy, int dt, int dx, const float* center, const float* theta,
     float* recon, int ngridx, int ngridy, const char* fname, const float* filter_par)
 {
+    (void) fname;
+    (void) filter_par;
     if(dy == 0 || dt == 0 || dx == 0)
         return;
 
-    float* gridx  = (float*) malloc((ngridx + 1) * sizeof(float));
-    float* gridy  = (float*) malloc((ngridy + 1) * sizeof(float));
-    float* coordx = (float*) malloc((ngridy + 1) * sizeof(float));
-    float* coordy = (float*) malloc((ngridx + 1) * sizeof(float));
-    float* ax     = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    float* ay     = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    float* bx     = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    float* by     = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    float* coorx  = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    float* coory  = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    float* dist   = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    int*   indi   = (int*) malloc((ngridx + ngridy) * sizeof(int));
-
-    assert(coordx != NULL && coordy != NULL && ax != NULL && ay != NULL && by != NULL &&
-           bx != NULL && coorx != NULL && coory != NULL && dist != NULL && indi != NULL);
-
-    int   s, p, d, n;
-    int   quadrant;
-    float theta_p, sin_p, cos_p;
-    float mov, xi, yi;
-    int   asize, bsize, csize;
-    int   ind_data, ind_recon;
-
-    // For each slice
-    for(s = 0; s < dy; s++)
+    const size_t  plane_len  = (size_t) ngridx * (size_t) ngridy;
+    const size_t  sino_plane = (size_t) dt * (size_t) dx;
+    const size_t  tile_cap   = (size_t) RECON_TILE_DIM * (size_t) RECON_TILE_DIM;
+    const size_t  blk32_cap  = (size_t) 1024u * (size_t) 1024u;
+    const int     use_blk32  = (plane_len > tile_cap && plane_len <= blk32_cap);
+    const int     use_tiling = (plane_len > blk32_cap);
+    const int     nbx        = (ngridx + 31) >> 5;
+    const int     nby        = (ngridy + 31) >> 5;
+    const size_t  blk_plane  = (size_t) nbx * (size_t) nby * 1024u;
+    int           blk_batch_cap = 1;
+    if(use_blk32)
     {
-        preprocessing(ngridx, ngridy, dx, center[s], &mov, gridx,
-                      gridy);  // Outputs: mov, gridx, gridy
+        blk_batch_cap =
+            (int) (((size_t) 16u * 1024u * 1024u) / (blk_plane * sizeof(float)));
+        if(blk_batch_cap < 1)
+            blk_batch_cap = 1;
+        if(blk_batch_cap > 4)
+            blk_batch_cap = 4;
+        if(blk_batch_cap > dy)
+            blk_batch_cap = dy;
+    }
+    recon_scratch sc;
+    int           ok = recon_scratch_init(&sc, ngridx, ngridy, dt, dx);
+    const int     tile_batch = dy < FBP_TILED_SLICE_BATCH ? dy : FBP_TILED_SLICE_BATCH;
+    float*        tile_buf =
+        use_tiling
+            ? (float*) malloc((size_t) tile_batch * tile_cap * sizeof(float))
+            : (use_blk32
+                   ? (float*) malloc((size_t) blk_batch_cap * blk_plane * sizeof(float))
+                   : NULL);
 
-        // For each projection angle
-        for(p = 0; p < dt; p++)
+    assert(ok && ((!use_tiling && !use_blk32) || tile_buf != NULL));
+    (void) ok;
+
+    // use_double_fmod=0: upstream fbp uses float fmodf(theta[p], 2*pi); required for 0 ULP parity.
+    recon_precompute_angles(theta, dt, 0, sc.quadrant, sc.sin_p, sc.cos_p);
+
+    const float xi = (float) (-ngridx - ngridy);
+
+    // Group consecutive slices with identical rotation centers to amortize ray tracing
+    // across slices while preserving exact ascending (p, d, n) summation order (0 ULP).
+    int s = 0;
+    while(s < dy)
+    {
+        const float cur_center = center[s];
+        // use_double_yi=0: upstream fbp computes yi in float; required for 0 ULP parity.
+        recon_precompute_yi(dx, cur_center, 0, sc.yi);
+
+        int s_end = s + 1;
+        while(s_end < dy && center[s_end] == cur_center)
         {
-            // Calculate the sin and cos values
-            // of the projection angle and find
-            // at which quadrant on the cartesian grid.
-            theta_p  = fmodf(theta[p], 2.0f * (float) M_PI);
-            quadrant = calc_quadrant(theta_p);
-            sin_p    = sinf(theta_p);
-            cos_p    = cosf(theta_p);
+            ++s_end;
+        }
 
-            // For each detector pixel
-            for(d = 0; d < dx; d++)
+        if(!use_tiling && !use_blk32)
+        {
+            // Small grid (<= 256x256): already fits in L2 cache; direct multi-slice pass.
+            for(int p = 0; p < dt; ++p)
             {
-                // Calculate coordinates
-                xi = -ngridx - ngridy;
-                yi = 0.5f * (1 - dx) + d + mov;
-                calc_coords(ngridx, ngridy, xi, yi, sin_p, cos_p, gridx, gridy, coordx,
-                            coordy);
+                const int    quadrant = sc.quadrant[p];
+                const float  sin_p    = sc.sin_p[p];
+                const float  cos_p    = sc.cos_p[p];
+                const size_t p_off    = (size_t) p * (size_t) dx;
 
-                // Merge the (coordx, gridy) and (gridx, coordy)
-                trim_coords(ngridx, ngridy, coordx, coordy, gridx, gridy, &asize, ax, ay,
-                            &bsize, bx, by);
-
-                // Sort the array of intersection points (ax, ay) and
-                // (bx, by). The new sorted intersection points are
-                // stored in (coorx, coory). Total number of points
-                // are csize.
-                sort_intersections(quadrant, asize, ax, ay, bsize, bx, by, &csize, coorx,
-                                   coory);
-
-                // Calculate the distances (dist) between the
-                // intersection points (coorx, coory). Find the
-                // indices of the pixels on the reconstruction grid.
-                calc_dist(ngridx, ngridy, csize, coorx, coory, indi, dist);
-
-                // Update
-                ind_recon = s * ngridx * ngridy;
-                ind_data  = d + p * dx + s * dt * dx;
-                for(n = 0; n < csize - 1; n++)
+                for(int d = 0; d < dx; ++d)
                 {
-                    recon[indi[n] + ind_recon] += data[ind_data] * dist[n];
+                    int          asize, bsize, csize;
+                    const float* ay_p;
+                    const float* bx_p;
+                    calc_and_trim_coords_fast(ngridx, ngridy, xi, sc.yi[d], sin_p, cos_p,
+                                              sc.gridx, sc.gridy, &asize, sc.ax, sc.ay,
+                                              &ay_p, &bsize, sc.bx, &bx_p, sc.by);
+                    if(asize + bsize < 2)
+                        continue;
+
+                    sort_intersections(quadrant, asize, sc.ax, ay_p, bsize, bx_p, sc.by,
+                                       &csize, sc.coorx, sc.coory);
+                    calc_dist(ngridx, ngridy, csize, sc.coorx, sc.coory, sc.indi,
+                              sc.dist);
+
+                    const int segs = csize - 1;
+                    for(int sb = s; sb < s_end; ++sb)
+                    {
+                        float*      recon_s = recon + (size_t) sb * plane_len;
+                        const float val = data[(size_t) sb * sino_plane + p_off + (size_t) d];
+                        for(int n = 0; n < segs; ++n)
+                        {
+                            recon_s[sc.indi[n]] += val * sc.dist[n];
+                        }
+                    }
                 }
             }
         }
+        else if(use_blk32)
+        {
+            // Medium grid (256^2 < plane <= 1024^2): single-pass 32x32 page-blocked multi-slice
+            // backprojection — traces every ray ONCE instead of per-tile (0 ULP).
+            for(int sb0 = s; sb0 < s_end; sb0 += blk_batch_cap)
+            {
+                const int batch =
+                    (s_end - sb0 < blk_batch_cap) ? (s_end - sb0) : blk_batch_cap;
+                for(int k = 0; k < batch; ++k)
+                {
+                    recon_pack_blk32(recon + (size_t) (sb0 + k) * plane_len,
+                                     tile_buf + (size_t) k * blk_plane, ngridx, ngridy);
+                }
+
+                for(int p = 0; p < dt; ++p)
+                {
+                    const int    quadrant = sc.quadrant[p];
+                    const float  sin_p    = sc.sin_p[p];
+                    const float  cos_p    = sc.cos_p[p];
+                    const size_t p_off    = (size_t) p * (size_t) dx;
+
+                    for(int d = 0; d < dx; ++d)
+                    {
+                        int          asize, bsize, csize;
+                        const float* ay_p;
+                        const float* bx_p;
+                        calc_and_trim_coords_fast(ngridx, ngridy, xi, sc.yi[d], sin_p,
+                                                  cos_p, sc.gridx, sc.gridy, &asize,
+                                                  sc.ax, sc.ay, &ay_p, &bsize, sc.bx,
+                                                  &bx_p, sc.by);
+                        if(asize + bsize < 2)
+                            continue;
+
+                        sort_intersections(quadrant, asize, sc.ax, ay_p, bsize, bx_p,
+                                           sc.by, &csize, sc.coorx, sc.coory);
+                        calc_dist_blk32(ngridx, ngridy, nby, csize, sc.coorx, sc.coory,
+                                        sc.indi, sc.dist);
+
+                        const int segs = csize - 1;
+                        if(batch == 2)
+                        {
+                            float*      rb0 = tile_buf;
+                            float*      rb1 = tile_buf + blk_plane;
+                            const float v0 =
+                                data[(size_t) sb0 * sino_plane + p_off + (size_t) d];
+                            const float v1 =
+                                data[(size_t) (sb0 + 1) * sino_plane + p_off +
+                                     (size_t) d];
+                            for(int n = 0; n < segs; ++n)
+                            {
+                                const int   idx = sc.indi[n];
+                                const float dn  = sc.dist[n];
+                                rb0[idx] += v0 * dn;
+                                rb1[idx] += v1 * dn;
+                            }
+                        }
+                        else
+                        {
+                            for(int k = 0; k < batch; ++k)
+                            {
+                                float*      rb  = tile_buf + (size_t) k * blk_plane;
+                                const float val = data[(size_t) (sb0 + k) * sino_plane +
+                                                       p_off + (size_t) d];
+                                for(int n = 0; n < segs; ++n)
+                                {
+                                    rb[sc.indi[n]] += val * sc.dist[n];
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for(int k = 0; k < batch; ++k)
+                {
+                    recon_unpack_blk32(tile_buf + (size_t) k * blk_plane,
+                                       recon + (size_t) (sb0 + k) * plane_len, ngridx,
+                                       ngridy);
+                }
+            }
+        }
+        else
+        {
+            // Large grid (> 1024x1024): 2D cache-tiled exact 0 ULP backprojection.
+            // Processes up to FBP_TILED_SLICE_BATCH equal-center slices per tile pass.
+            const float yi0 = sc.yi[0];
+            for(int sb0 = s; sb0 < s_end; sb0 += FBP_TILED_SLICE_BATCH)
+            {
+                const int batch =
+                    (s_end - sb0 < FBP_TILED_SLICE_BATCH) ? (s_end - sb0)
+                                                          : FBP_TILED_SLICE_BATCH;
+
+                for(int tx = 0; tx < ngridx; tx += RECON_TILE_DIM)
+                {
+                    const int tx_end = (tx + RECON_TILE_DIM < ngridx)
+                                           ? (tx + RECON_TILE_DIM)
+                                           : ngridx;
+                    const int th     = tx_end - tx;
+
+                    for(int ty = 0; ty < ngridy; ty += RECON_TILE_DIM)
+                    {
+                        const int ty_end = (ty + RECON_TILE_DIM < ngridy)
+                                               ? (ty + RECON_TILE_DIM)
+                                               : ngridy;
+                        const int tw     = ty_end - ty;
+
+                        // Load initial recon tile(s) into L2-resident tile_buf
+                        for(int k = 0; k < batch; ++k)
+                        {
+                            const float* src_s = recon + (size_t) (sb0 + k) * plane_len;
+                            float*       tb    = tile_buf + (size_t) k * tile_cap;
+                            for(int r = 0; r < th; ++r)
+                            {
+                                memcpy(tb + (size_t) r * (size_t) tw,
+                                       src_s + (size_t) (tx + r) * (size_t) ngridy + ty,
+                                       (size_t) tw * sizeof(float));
+                            }
+                        }
+
+                        for(int p = 0; p < dt; ++p)
+                        {
+                            const int    quadrant = sc.quadrant[p];
+                            const float  sin_p    = sc.sin_p[p];
+                            const float  cos_p    = sc.cos_p[p];
+                            const size_t p_off    = (size_t) p * (size_t) dx;
+
+                            int m_lo, m_hi, n_lo, n_hi, d_lo, d_hi;
+                            recon_tile_det_range(ngridx, ngridy, tx, tx_end, ty, ty_end,
+                                                 sin_p, cos_p, sc.gridx, sc.gridy, yi0,
+                                                 dx, &m_lo, &m_hi, &n_lo, &n_hi, &d_lo,
+                                                 &d_hi);
+
+                            for(int d = d_lo; d < d_hi; ++d)
+                            {
+                                int          asize, bsize, csize;
+                                const float* ay_p;
+                                const float* bx_p;
+                                calc_and_trim_coords_sub_fast(
+                                    ngridx, ngridy, m_lo, m_hi, n_lo, n_hi, xi, sc.yi[d],
+                                    sin_p, cos_p, sc.gridx, sc.gridy, &asize, sc.ax,
+                                    sc.ay, &ay_p, &bsize, sc.bx, &bx_p, sc.by);
+                                if(asize + bsize < 2)
+                                    continue;
+
+                                sort_intersections(quadrant, asize, sc.ax, ay_p, bsize,
+                                                   bx_p, sc.by, &csize, sc.coorx,
+                                                   sc.coory);
+                                const int segs = calc_dist_tile(
+                                    ngridx, ngridy, tx, tx_end, ty, ty_end, csize,
+                                    sc.coorx, sc.coory, sc.indi, sc.dist);
+                                if(segs == 0)
+                                    continue;
+
+                                if(batch == 1)
+                                {
+                                    const float val =
+                                        data[(size_t) sb0 * sino_plane + p_off +
+                                             (size_t) d];
+                                    for(int n = 0; n < segs; ++n)
+                                    {
+                                        tile_buf[sc.indi[n]] += val * sc.dist[n];
+                                    }
+                                }
+                                else
+                                {
+                                    for(int k = 0; k < batch; ++k)
+                                    {
+                                        float*      tb  = tile_buf + (size_t) k * tile_cap;
+                                        const float val = data[(size_t) (sb0 + k) *
+                                                                   sino_plane +
+                                                               p_off + (size_t) d];
+                                        for(int n = 0; n < segs; ++n)
+                                        {
+                                            tb[sc.indi[n]] += val * sc.dist[n];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Store updated tile(s) back to recon
+                        for(int k = 0; k < batch; ++k)
+                        {
+                            float*       dst_s = recon + (size_t) (sb0 + k) * plane_len;
+                            const float* tb    = tile_buf + (size_t) k * tile_cap;
+                            for(int r = 0; r < th; ++r)
+                            {
+                                memcpy(dst_s + (size_t) (tx + r) * (size_t) ngridy + ty,
+                                       tb + (size_t) r * (size_t) tw,
+                                       (size_t) tw * sizeof(float));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        s = s_end;
     }
 
-    free(gridx);
-    free(gridy);
-    free(coordx);
-    free(coordy);
-    free(ax);
-    free(ay);
-    free(bx);
-    free(by);
-    free(coorx);
-    free(coory);
-    free(dist);
-    free(indi);
+    free(tile_buf);
+    recon_scratch_free(&sc);
 }

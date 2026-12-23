@@ -105,6 +105,23 @@ class ReconstructionAlgorithmTestCase(unittest.TestCase):
                         read_file('fbp.npy'),
                         rtol=1e-2)
 
+    def test_fbp_diagonal_on_rectangular_grid(self):
+        # A unit ray a quarter pixel off the diagonal crosses two pixels
+        # per row. Its shorter segment has length 2 * 0.25, and the two
+        # lengths sum to sqrt(2). Swap axes to clip against both grid edges.
+        data = np.ones((1, 1, 1), dtype=np.float32)
+        for nx, ny in ((5, 11), (11, 5)):
+            offset = (ny - nx) // 2
+            expected = ((np.sqrt(2) - 0.5) * np.eye(nx, ny, k=offset)
+                        + 0.5 * np.eye(nx, ny, k=offset + 1))
+            for angle, image in ((np.pi / 4, expected),
+                                 (3 * np.pi / 4, expected[:, ::-1])):
+                with self.subTest(nx=nx, ny=ny, angle=angle):
+                    result = recon(data, np.array([angle], dtype=np.float32),
+                                   center=0.25, algorithm='fbp', filter_name='none',
+                                   num_gridx=nx, num_gridy=ny, ncore=1)
+                    assert_allclose(result[0], image, atol=1e-5)
+
     def test_fbp_filter_name_affects_output(self):
         # Regression test for #663: fbp used to ignore filter_name and
         # produce byte-identical output for every filter. Each distinct

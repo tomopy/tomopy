@@ -52,41 +52,34 @@ tv(const float* data, int dy, int dt, int dx, const float* center, const float* 
     if(dy == 0 || dt == 0 || dx == 0)
         return;
 
-    float* gridx    = (float*) malloc((ngridx + 1) * sizeof(float));
-    float* gridy    = (float*) malloc((ngridy + 1) * sizeof(float));
-    float* coordx   = (float*) malloc((ngridy + 1) * sizeof(float));
-    float* coordy   = (float*) malloc((ngridx + 1) * sizeof(float));
-    float* ax       = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    float* ay       = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    float* bx       = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    float* by       = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    float* coorx    = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    float* coory    = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    float* dist     = (float*) malloc((ngridx + ngridy) * sizeof(float));
-    int*   indi     = (int*) malloc((ngridx + ngridy) * sizeof(int));
-    float* simdata  = (float*) malloc((dy * dt * dx) * sizeof(float));
-    float* sum_dist = (float*) malloc((ngridx * ngridy) * sizeof(float));
+    recon_scratch sc;
+    int           ok       = recon_scratch_init(&sc, ngridx, ngridy, dt, dx);
+    float*        simdata  = (float*) malloc((size_t) dy * dt * dx * sizeof(float));
+    float*        sum_dist = (float*) malloc((size_t) ngridx * ngridy * sizeof(float));
 
-    float* update = (float*) malloc((dy * ngridx * ngridy) * sizeof(float));
-    float* prox0x = (float*) malloc((dy * ngridx * ngridy) * sizeof(float));
-    float* prox0y = (float*) malloc((dy * ngridx * ngridy) * sizeof(float));
+    float* update = (float*) malloc((size_t) dy * ngridx * ngridy * sizeof(float));
+    float* prox0x = (float*) malloc((size_t) dy * ngridx * ngridy * sizeof(float));
+    float* prox0y = (float*) malloc((size_t) dy * ngridx * ngridy * sizeof(float));
 
-    float* prox1   = (float*) malloc((dy * dt * dx) * sizeof(float));
-    float* adjdata = (float*) malloc((dy * ngridx * ngridy) * sizeof(float));
+    float* prox1   = (float*) malloc((size_t) dy * dt * dx * sizeof(float));
+    float* adjdata = (float*) malloc((size_t) dy * ngridx * ngridy * sizeof(float));
 
-    assert(coordx != NULL && coordy != NULL && ax != NULL && ay != NULL && by != NULL &&
-           bx != NULL && coorx != NULL && coory != NULL && dist != NULL && indi != NULL &&
-           simdata != NULL && sum_dist != NULL && update != NULL);
+    assert(ok && simdata != NULL && sum_dist != NULL && update != NULL &&
+           prox0x != NULL && prox0y != NULL && prox1 != NULL && adjdata != NULL);
+    (void) ok;
 
-    int    s, p, d, i, n;
-    int    quadrant;
-    float  theta_p, sin_p, cos_p;
-    float  mov, xi, yi;
-    int    asize, bsize, csize;
-    double upd;
-    int    ind_data, ind_recon;
-    float  sum_dist2;
-    int    ix, iy;
+    // use_double_fmod=0: upstream tv uses float fmodf(theta[p], 2*pi); required for 0 ULP parity.
+    recon_precompute_angles(theta, dt, 0, sc.quadrant, sc.sin_p, sc.cos_p);
+
+    const float xi          = (float) (-ngridx - ngridy);
+    int         has_yi      = 0;
+    float       last_center = 0.0f;
+    int         s, p, d, i, n;
+    int         asize, bsize, csize;
+    double      upd;
+    int         ind_data, ind_recon;
+    float       sum_dist2;
+    int         ix, iy;
 
     // regularization parameters
     float c;
@@ -152,50 +145,49 @@ tv(const float* data, int dy, int dt, int dx, const float* center, const float* 
 
             // compute proximal of the projections
             // prox1 = 1*(prox1+c*R(recon)-c*data)/(1+c);
-            preprocessing(ngridx, ngridy, dx, center[s], &mov, gridx,
-                          gridy);  // Outputs: mov, gridx, gridy
+            if(!has_yi || center[s] != last_center)
+            {
+                // use_double_yi=0: upstream tv computes yi in float; required for 0 ULP parity.
+                recon_precompute_yi(dx, center[s], 0, sc.yi);
+                last_center = center[s];
+                has_yi      = 1;
+            }
 
             // initialize sum_dist and update to zero
-            memset(sum_dist, 0, (ngridx * ngridy) * sizeof(float));
+            memset(sum_dist, 0, (size_t) ngridx * ngridy * sizeof(float));
 
             // For each projection angle
             for(p = 0; p < dt; p++)
             {
-                // Calculate the sin and cos values
-                // of the projection angle and find
-                // at which quadrant on the cartesian grid.
-                theta_p  = fmodf(theta[p], 2.0f * (float) M_PI);
-                quadrant = calc_quadrant(theta_p);
-                sin_p    = sinf(theta_p);
-                cos_p    = cosf(theta_p);
+                const int   quadrant = sc.quadrant[p];
+                const float sin_p    = sc.sin_p[p];
+                const float cos_p    = sc.cos_p[p];
 
                 // For each detector pixel
                 for(d = 0; d < dx; d++)
                 {
-                    // Calculate coordinates
-                    xi = -ngridx - ngridy;
-                    yi = 0.5f * (1 - dx) + d + mov;
-                    calc_coords(ngridx, ngridy, xi, yi, sin_p, cos_p, gridx, gridy,
-                                coordx, coordy);
-
-                    // Merge the (coordx, gridy) and (gridx, coordy)
-                    trim_coords(ngridx, ngridy, coordx, coordy, gridx, gridy, &asize, ax,
-                                ay, &bsize, bx, by);
+                    const float yi = sc.yi[d];
+                    calc_and_trim_coords(ngridx, ngridy, xi, yi, sin_p, cos_p, sc.gridx,
+                                         sc.gridy, &asize, sc.ax, sc.ay, &bsize, sc.bx,
+                                         sc.by);
+                    if(asize + bsize < 2)
+                        continue;
 
                     // Sort the array of intersection points (ax, ay) and
                     // (bx, by). The new sorted intersection points are
                     // stored in (coorx, coory). Total number of points
                     // are csize.
-                    sort_intersections(quadrant, asize, ax, ay, bsize, bx, by, &csize,
-                                       coorx, coory);
+                    sort_intersections(quadrant, asize, sc.ax, sc.ay, bsize, sc.bx, sc.by,
+                                       &csize, sc.coorx, sc.coory);
 
                     // Calculate the distances (dist) between the
                     // intersection points (coorx, coory). Find the
                     // indices of the pixels on the reconstruction grid.
-                    calc_dist(ngridx, ngridy, csize, coorx, coory, indi, dist);
+                    calc_dist(ngridx, ngridy, csize, sc.coorx, sc.coory, sc.indi,
+                              sc.dist);
 
                     // Calculate simdata
-                    calc_simdata(s, p, d, ngridx, ngridy, dt, dx, csize, indi, dist,
+                    calc_simdata(s, p, d, ngridx, ngridy, dt, dx, csize, sc.indi, sc.dist,
                                  recon,
                                  simdata);  // Output: simdata
 
@@ -208,15 +200,16 @@ tv(const float* data, int dy, int dt, int dx, const float* center, const float* 
                     sum_dist2 = 0.0f;
                     for(n = 0; n < csize - 1; n++)
                     {
-                        sum_dist2 += dist[n] * dist[n];
-                        sum_dist[indi[n]] += dist[n];
+                        sum_dist2 += sc.dist[n] * sc.dist[n];
+                        sum_dist[sc.indi[n]] += sc.dist[n];
                     }
 
                     // adjoint Radon of the prox1 for further computations
                     // adjdata = R^*(prox1)
                     if(sum_dist2 != 0.0f)
                         for(n = 0; n < csize - 1; n++)
-                            adjdata[ind_recon + indi[n]] += r * prox1[ind_data] * dist[n];
+                            adjdata[ind_recon + sc.indi[n]] +=
+                                r * prox1[ind_data] * sc.dist[n];
                 }
             }
 
@@ -266,18 +259,6 @@ tv(const float* data, int dy, int dt, int dx, const float* center, const float* 
                 recon[ind_recon + iy * ngridx + ix] *= r;
     }
 
-    free(gridx);
-    free(gridy);
-    free(coordx);
-    free(coordy);
-    free(ax);
-    free(ay);
-    free(bx);
-    free(by);
-    free(coorx);
-    free(coory);
-    free(dist);
-    free(indi);
     free(simdata);
     free(sum_dist);
     free(update);
@@ -285,4 +266,5 @@ tv(const float* data, int dy, int dt, int dx, const float* center, const float* 
     free(prox0y);
     free(prox1);
     free(adjdata);
+    recon_scratch_free(&sc);
 }
