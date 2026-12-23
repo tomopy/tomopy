@@ -50,9 +50,6 @@
 Module for multiprocessing tasks.
 """
 
-from __future__ import (absolute_import, division, print_function,
-                        unicode_literals)
-
 import numpy as np
 import multiprocessing as mp
 import math
@@ -87,7 +84,7 @@ def get_rank():
         from mpi4py import MPI
         comm_w = MPI.COMM_WORLD
         return comm_w.Get_rank()
-    except:
+    except ModuleNotFoundError:
         return 0
 
 
@@ -97,7 +94,7 @@ def get_nproc():
         from mpi4py import MPI
         comm_w = MPI.COMM_WORLD
         return comm_w.Get_size()
-    except:
+    except ModuleNotFoundError:
         return 1
 
 def barrier():
@@ -106,7 +103,7 @@ def barrier():
         from mpi4py import MPI
         comm_w = MPI.COMM_WORLD
         comm_w.Barrier()
-    except:
+    except ModuleNotFoundError:
         pass
 
 

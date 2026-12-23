@@ -1,0 +1,30 @@
+name: tomopy
+channels:
+  - conda-forge
+dependencies:
+  # c-compiler / cxx-compiler intentionally omitted on macOS: the
+  # conda-forge clang 21 shipped with those packages is incompatible with
+  # Apple's stricter ld on macOS 15.4+ ('libLTO.dylib' naming
+  # requirement). Without them, the pipeline's CC=$(which clang) picks
+  # up /usr/bin/clang, which works. See #668.
+  - cmake
+  - dxchange
+  - git
+  - h5py
+  - ninja
+  - numexpr==2.*
+  - numpy>=2.0,<3
+  - python=3.10
+  - pywavelets==1.*
+  - scikit-image>=0.22,<0.26
+  - scipy >=1.12,<2
+  - setuptools_scm
+  - tifffile>=2019,<2025.2.18
+# Optional packages
+  # - pyctest>0.0.10
+  - mkl
+  - mkl-devel
+  - mkl_fft >=1.2,<2
+  - opencv>=3.4,<5
+  - pytest
+  - pytest-cov

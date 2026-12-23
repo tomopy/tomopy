@@ -50,9 +50,6 @@
 Module for internal utility functions.
 """
 
-from __future__ import (absolute_import, division, print_function,
-                        unicode_literals)
-
 import logging
 import warnings
 import tifffile
@@ -115,7 +112,7 @@ def write_tiff(data, fname='tmp/data', digit=None, ext='tiff'):
     if not os.path.exists(dname):
         os.makedirs(dname)
     # Save the file.
-    tifffile.imsave(fname, data)
+    tifffile.imwrite(fname, data)
 
 
 if fft_impl == 'mkl_fft':
@@ -129,11 +126,11 @@ if fft_impl == 'mkl_fft':
 
 
     def fft2(x, s=None, axes=(-2,-1), overwrite_input=False, extra_info=None):
-        return mkl_fft.fft2(x, shape=s, axes=axes, overwrite_x=overwrite_input)
+        return mkl_fft.fft2(x, s=s, axes=axes, overwrite_x=overwrite_input)
 
 
     def ifft2(x, s=None, axes=(-2,-1), overwrite_input=False, extra_info=None):
-        return mkl_fft.ifft2(x, shape=s, axes=axes, overwrite_x=overwrite_input)
+        return mkl_fft.ifft2(x, s=s, axes=axes, overwrite_x=overwrite_input)
 
 else:
     import numpy as np

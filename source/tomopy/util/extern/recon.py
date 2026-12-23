@@ -80,7 +80,7 @@ __all__ = ['c_project',
            'c_vector2',
            'c_vector3']
 
-LIB_TOMOPY_RECON = c_shared_lib("libtomopy-recon")
+LIB_TOMOPY_RECON = c_shared_lib("tomo-recon")
 
 
 def c_project(obj, center, tomo, theta):
@@ -235,17 +235,101 @@ def c_bart(tomo, center, recon, theta, **kwargs):
         dtype.as_c_int_p(kwargs['ind_block']))
 
 
-def c_fbp(tomo, center, recon, theta, **kwargs):
-    if len(tomo.shape) == 2:
-        # no y-axis (only one slice)
-        dy = 1
+def _fbp_filter_weights(dx, filter_name, filter_par):
+    """Build 1D FBP filter weights in frequency space.
+
+    Returns an array of length ``n // 2 + 1`` suitable for use with
+    ``numpy.fft.rfft`` on a zero-padded signal of length ``n``, where
+    ``n`` is the next power of two greater than or equal to ``2 * dx``.
+
+    Formulas mirror ``include/libtomo/filters.h`` so that the Python
+    pre-filtering here produces the same frequency response the gridrec
+    C code applies internally.
+    """
+    name = filter_name.decode('ascii') if isinstance(filter_name, (bytes, bytearray)) else filter_name
+    n = 1
+    while n < 2 * dx:
+        n <<= 1
+    freqs = np.fft.rfftfreq(n).astype(np.float32)  # in [0, 0.5]
+    par = np.asarray(filter_par, dtype=np.float32).ravel() if filter_par is not None else np.zeros(2, dtype=np.float32)
+    ax = np.abs(2.0 * freqs)
+
+    if name == 'none':
+        w = np.ones_like(freqs)
+    elif name == 'ramlak':
+        w = ax
+    elif name == 'shepp':
+        w = np.zeros_like(freqs)
+        nz = freqs > 0
+        w[nz] = ax[nz] * np.sin(np.pi * freqs[nz]) / (np.pi * freqs[nz])
+    elif name == 'cosine':
+        w = ax * np.cos(np.pi * freqs)
+    elif name == 'hann':
+        w = ax * 0.5 * (1.0 + np.cos(2 * np.pi * freqs / par[0]))
+    elif name == 'hamming':
+        w = ax * (0.54 + 0.46 * np.cos(2 * np.pi * freqs / par[0]))
+    elif name == 'parzen':
+        w = ax * np.power(np.clip(1.0 - np.abs(freqs) / par[0], 0.0, None), 3)
+    elif name == 'butterworth':
+        w = ax / (1.0 + np.power(freqs / par[0], 2 * par[1]))
+    elif name == 'custom':
+        # par has one coefficient per frequency bin.
+        w = np.asarray(par[:freqs.size], dtype=np.float32)
+    else:
+        # Fall back to Shepp-Logan (same default as the C get_filter()).
+        w = np.zeros_like(freqs)
+        nz = freqs > 0
+        w[nz] = ax[nz] * np.sin(np.pi * freqs[nz]) / (np.pi * freqs[nz])
+
+    return w.astype(np.float32), n
+
+
+def _apply_fbp_filter(tomo, filter_name, filter_par):
+    """Return a filtered copy of ``tomo`` ready for pure back-projection.
+
+    The C ``fbp()`` routine only back-projects; the ``F`` ("Filtered")
+    stage of FBP is done here in Python by per-row 1D FFT, multiplication
+    by the filter weights, and inverse FFT. Padding to the next power of
+    two >= 2*dx avoids cyclic convolution wraparound.
+    """
+    if tomo.ndim == 2:
         dt, dx = tomo.shape
+        dy = 1
+        work = tomo[np.newaxis]
     else:
         dy, dt, dx = tomo.shape
+        work = tomo
+
+    weights, n = _fbp_filter_weights(dx, filter_name, filter_par)
+    padded = np.zeros((dy, dt, n), dtype=np.float32)
+    padded[:, :, :dx] = work
+    spec = np.fft.rfft(padded, axis=-1)
+    spec *= weights  # broadcast over (dy, dt)
+    filtered = np.fft.irfft(spec, n=n, axis=-1).astype(np.float32)
+    filtered = np.ascontiguousarray(filtered[:, :, :dx])
+    if tomo.ndim == 2:
+        filtered = filtered[0]
+    return filtered
+
+
+def c_fbp(tomo, center, recon, theta, **kwargs):
+    # Pre-filter the sinogram in Python: the C fbp() routine performs only
+    # back-projection and ignores filter_name / filter_par. Applying the
+    # filter here makes recon(algorithm='fbp', filter_name=...) respect
+    # the requested filter. See tomopy#663.
+    filtered_tomo = _apply_fbp_filter(
+        tomo, kwargs['filter_name'], kwargs['filter_par'])
+
+    if len(filtered_tomo.shape) == 2:
+        # no y-axis (only one slice)
+        dy = 1
+        dt, dx = filtered_tomo.shape
+    else:
+        dy, dt, dx = filtered_tomo.shape
 
     LIB_TOMOPY_RECON.fbp.restype = dtype.as_c_void_p()
     return LIB_TOMOPY_RECON.fbp(
-        dtype.as_c_float_p(tomo),
+        dtype.as_c_float_p(filtered_tomo),
         dtype.as_c_int(dy),
         dtype.as_c_int(dt),
         dtype.as_c_int(dx),
@@ -255,7 +339,7 @@ def c_fbp(tomo, center, recon, theta, **kwargs):
         dtype.as_c_int(kwargs['num_gridx']),
         dtype.as_c_int(kwargs['num_gridy']),
         dtype.as_c_char_p(kwargs['filter_name']),
-        dtype.as_c_float_p(kwargs['filter_par']))  # filter_par
+        dtype.as_c_float_p(kwargs['filter_par']))  # filter_par (unused by C)
 
 
 def c_mlem(tomo, center, recon, theta, **kwargs):
@@ -363,7 +447,7 @@ def c_ospml_quad(tomo, center, recon, theta, **kwargs):
         dtype.as_c_int(kwargs['num_iter']),
         dtype.as_c_float_p(kwargs['reg_par']),
         dtype.as_c_int(kwargs['num_block']),
-        dtype.as_c_float_p(kwargs['ind_block']))  # TODO: should be int?
+        dtype.as_c_int_p(kwargs['ind_block']))
 
 
 def c_pml_hybrid(tomo, center, recon, theta, **kwargs):

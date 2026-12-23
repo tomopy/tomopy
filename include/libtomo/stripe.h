@@ -41,6 +41,8 @@
 // ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 // POSSIBILITY OF SUCH DAMAGE.
 
+// Module for stripe removal.
+
 #pragma once
 
 #ifdef WIN32
@@ -48,17 +50,18 @@
 #else
 #    define DLL
 #endif
-#define ANSI
 
-#ifdef __cplusplus
-extern "C"
-{
-#endif
+#include <stdbool.h>
 
-    DLL void gridrec(const float* data, int dy, int dt, int dx, const float* center,
-                     const float* theta, float* recon, int ngridx, int ngridy,
-                     const char fname[16], const float* filter_par);
+DLL void
+remove_stripe_sf(float* data, int dx, int dy, int dz, int size, int istart, int iend);
 
-#ifdef __cplusplus
-}
-#endif
+DLL int
+stripesdetect3d_main_float(float* Input, float* Output, int window_halflength_vertical,
+                           int ratio_radius, int ncores, int dimX, int dimY, int dimZ);
+
+DLL int
+stripesmask3d_main_float(float* Input, bool* Output, float threshold_val,
+                         int stripe_length_min, int stripe_depth_min,
+                         int stripe_width_min, float sensitivity, int ncores, int dimX,
+                         int dimY, int dimZ);
