@@ -82,9 +82,10 @@ fbp(const float* data, int dy, int dt, int dx, const float* center, const float*
     }
     recon_scratch sc;
     int           ok = recon_scratch_init(&sc, ngridx, ngridy, dt, dx);
+    const int     tile_batch = dy < FBP_TILED_SLICE_BATCH ? dy : FBP_TILED_SLICE_BATCH;
     float*        tile_buf =
         use_tiling
-            ? (float*) malloc(FBP_TILED_SLICE_BATCH * tile_cap * sizeof(float))
+            ? (float*) malloc((size_t) tile_batch * tile_cap * sizeof(float))
             : (use_blk32
                    ? (float*) malloc((size_t) blk_batch_cap * blk_plane * sizeof(float))
                    : NULL);

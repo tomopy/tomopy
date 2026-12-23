@@ -930,17 +930,19 @@ recon_scratch_init(recon_scratch* sc, int ry, int rz, int dt, int dx)
     const size_t dt_i     = (size_t) dt * sizeof(int);
     const size_t dx_f     = (size_t) dx * sizeof(float);
 
-    const size_t off_gx   = 0;
-    const size_t off_gy   = align_up_64(off_gx + gx_bytes);
+    const size_t off_gx = 0;
+    const size_t off_gy = align_up_64(off_gx + gx_bytes);
+    // A has at most rz + 1 points and B at most ry + 1. Once merged
+    // into coorx/coory, their storage can hold the distances and indices.
     const size_t off_ax   = align_up_64(off_gy + gy_bytes);
-    const size_t off_ay   = align_up_64(off_ax + fcap);
-    const size_t off_bx   = align_up_64(off_ay + fcap);
-    const size_t off_by   = align_up_64(off_bx + fcap);
-    const size_t off_cx   = align_up_64(off_by + fcap);
+    const size_t off_bx   = align_up_64(off_ax + gy_bytes);
+    const size_t off_ay   = align_up_64(off_bx + gx_bytes);
+    const size_t off_by   = align_up_64(off_ay + gy_bytes);
+    const size_t end_xy   = off_by + gx_bytes;
+    const size_t end_indi = off_ay + icap;
+    const size_t off_cx   = align_up_64(end_xy > end_indi ? end_xy : end_indi);
     const size_t off_cy   = align_up_64(off_cx + fcap);
-    const size_t off_dist = align_up_64(off_cy + fcap);
-    const size_t off_indi = align_up_64(off_dist + fcap);
-    const size_t off_sin  = align_up_64(off_indi + icap);
+    const size_t off_sin  = align_up_64(off_cy + fcap);
     const size_t off_cos  = align_up_64(off_sin + dt_f);
     const size_t off_quad = align_up_64(off_cos + dt_f);
     const size_t off_yi   = align_up_64(off_quad + dt_i);
@@ -962,8 +964,8 @@ recon_scratch_init(recon_scratch* sc, int ry, int rz, int dt, int dx)
     sc->by       = (float*) (buf + off_by);
     sc->coorx    = (float*) (buf + off_cx);
     sc->coory    = (float*) (buf + off_cy);
-    sc->dist     = (float*) (buf + off_dist);
-    sc->indi     = (int*) (buf + off_indi);
+    sc->dist     = sc->ax;
+    sc->indi     = (int*) (buf + off_ay);
     sc->sin_p    = (float*) (buf + off_sin);
     sc->cos_p    = (float*) (buf + off_cos);
     sc->quadrant = (int*) (buf + off_quad);

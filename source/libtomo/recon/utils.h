@@ -149,6 +149,7 @@ typedef struct
     float* by;
     float* coorx;
     float* coory;
+    // After sorting, dist reuses ax/bx and indi reuses ay/by.
     float* dist;
     int*   indi;
     float* sin_p;
