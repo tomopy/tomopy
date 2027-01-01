@@ -61,6 +61,20 @@ class MorphingTestCase(unittest.TestCase):
     def test_downsample(self):
         loop_dim(downsample, read_file('obj.npy'))
 
+    def test_downsample_remainder(self):
+        # Elements that do not fill a bin are ignored.
+        data = np.random.random((9, 10, 11)).astype(np.float32)
+        for level in (1, 2):
+            size = 2**level
+            for axis in range(3):
+                moved = np.moveaxis(data, axis, -1)
+                dim = moved.shape[-1] // size
+                expected = moved[..., :dim * size].reshape(
+                    moved.shape[:-1] + (dim, size)).mean(axis=-1)
+                assert_array_almost_equal(
+                    downsample(data, level=level, axis=axis),
+                    np.moveaxis(expected, -1, axis))
+
     def test_upsample(self):
         loop_dim(upsample, read_file('obj.npy'))
 
