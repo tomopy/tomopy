@@ -192,6 +192,10 @@ def downsample(arr, level=1, axis=2):
     """
     Downsample along specified axis of a 3D array.
 
+    Each output value is the mean of ``2**level`` elements. If the size of the
+    axis is not a multiple of ``2**level``, the remaining elements at the end
+    are ignored.
+
     Parameters
     ----------
     arr : ndarray
@@ -231,13 +235,18 @@ def upsample(arr, level=1, axis=2):
 
 
 def _sample(arr, level, axis, mode):
-    arr = dtype.as_float32(arr.copy())
-    dx, dy, dz = arr.shape
     # Determine the new size, dim, of the down-/up-sampled dimension
     if mode == 0:
         dim = int(arr.shape[axis] / np.power(2, level))
+        # The C function reads the array continuously, so the elements that do
+        # not fill a bin at the end of the axis must be removed beforehand.
+        slc = [slice(None)] * arr.ndim
+        slc[axis] = slice(0, dim * 2**level)
+        arr = arr[tuple(slc)]
     if mode == 1:
         dim = int(arr.shape[axis] * np.power(2, level))
+    arr = dtype.as_float32(arr.copy())
+    dx, dy, dz = arr.shape
 
     out = _init_out(arr, axis, dim)
     return extern.c_sample(mode, arr, dx, dy, dz, level, axis, out)
